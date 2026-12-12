@@ -5,7 +5,7 @@ import { getStateStore } from '../lib/state-store';
 import type { StateStore } from '../lib/state-store';
 import { buildBalancer } from '../strategies';
 import { Eligibility } from '../strategies/eligibility';
-import { invalidateSettings, invalidateAccounts } from '../lib/cache';
+import { invalidateSettings, invalidateAccounts, resetAllCaches, clearStale } from '../lib/cache';
 import { modelsUrlFor, modelsAuthFor } from '../proxy/proxy';
 import type { Account } from '../types';
 import { crypto } from './_crypto';
@@ -19,6 +19,33 @@ export const api = new Hono<Bindings>();
 api.onError((err, c) => {
   console.error('[api] handler error:', err);
   return c.json({ error: String((err as any)?.message || err), degraded: true }, 503);
+});
+
+// ---------- 一次性导入 (D1 → DO 迁移, 2026-12-13) ----------
+// 独立鉴权: x-import-token 对 env.STATE_IMPORT_TOKEN (我们生成的 secret, 用完即删)。
+// 不走 DASHBOARD_PASSWORD: 迁移脚本只掌握这个一次性 token, 不需要面板密码。
+// 必须在下方 api.use('*') 认证中间件之前注册, 否则会被 x-admin-token 拦截。
+api.post('/admin/import', async (c) => {
+  const want = c.env.STATE_IMPORT_TOKEN;
+  if (!want) return c.json({ error: 'import disabled' }, 404);
+  const got = c.req.header('x-import-token') || '';
+  // 定长异或比较, 防时序侧信道
+  let diff = got.length === want.length ? 0 : 1;
+  for (let i = 0; i < want.length; i++) diff |= (got.charCodeAt(i) ^ want.charCodeAt(i));
+  if (diff !== 0) return c.json({ error: 'unauthorized' }, 401);
+
+  const body = await c.req.json().catch(() => null) as any;
+  const blob = body && body.blob ? body.blob : body;
+  if (!blob || !Array.isArray(blob.accounts) || !blob.accounts.length) {
+    return c.json({ error: 'invalid blob: accounts must be a non-empty array' }, 400);
+  }
+  const db = getStateStore(c.env);
+  const out = await db.importBlob(blob);
+  if (!out.ok) return c.json({ error: out.error ?? 'import failed' }, 400);
+  // DO 覆盖后立即清读缓存, 否则面板/serve-stale 还会显示旧(空)快照
+  resetAllCaches();
+  clearStale();
+  return c.json({ ok: true, accounts: out.accounts ?? blob.accounts.length });
 });
 
 // 简单认证: 若配置了 DASHBOARD_PASSWORD, 管理接口需要 x-admin-token

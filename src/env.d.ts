@@ -22,6 +22,10 @@ export type Env = {
   // ---- 部署 bootstrap (一次性) ----
   // 迁移脚本生成的 state blob JSON (<5KB): DO 冷启动且存储为空时导入, 之后删除该 secret。
   STATE_BOOTSTRAP?: string;
+  // ---- 一次性导入 token (D1 → DO 迁移) ----
+  // POST /api/admin/import 的独立鉴权: 迁移脚本只掌握这个一次性 secret,
+  // 不碰面板密码。导入完成后删除该 secret, 端点随之失效 (404)。
+  STATE_IMPORT_TOKEN?: string;
 };
 
 export type RouteContext = {

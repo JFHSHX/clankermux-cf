@@ -1,6 +1,7 @@
 // 本地测试入口 — Node 直驱 worker (StateStore DO 架构, 见 ./harness.ts 头部说明)
 //   T1-T10   功能正确性 + 记账异步化 A/B + 缓存/单飞
 //   T31-T38  降级分级 (DO 不可用三态) + 重启恢复 + 窗口滚动 + 环形上限 + burst 记账
+//   T39      一次性导入 /api/admin/import (D1 → DO 迁移, STATE_IMPORT_TOKEN 鉴权)
 import path from 'node:path';
 import { spawn, execSync, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -285,6 +286,46 @@ async function main(): Promise<void> {
   const r38b = await call('/health');
   check('T38.2 /health 不受影响', r38b.status === 200, r38b.text);
   setStateReadFailure(false);
+
+  section('T39 一次性导入 /api/admin/import (D1 → DO 迁移)');
+  {
+    const IMP_TOKEN = 'imp-token-t39';
+    const impEnv = { ...env, STATE_IMPORT_TOKEN: IMP_TOKEN };
+    // 4.1 未配置 STATE_IMPORT_TOKEN -> 端点不存在 (404)
+    const r39a = await call('/api/admin/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ accounts: [{ id: 'x' }] }) });
+    check('T39.1 未配 token → 404 disabled', r39a.status === 404 && r39a.text.includes('import disabled'), r39a.status + ' ' + r39a.text);
+    // 4.2 token 错误 -> 401
+    const r39b = await call('/api/admin/import', { method: 'POST', headers: { 'content-type': 'application/json', 'x-import-token': 'wrong' }, body: JSON.stringify({ accounts: [{ id: 'x' }] }) }, impEnv);
+    check('T39.2 错误 token → 401', r39b.status === 401, r39b.status + ' ' + r39b.text);
+    // 4.3 blob 形如乱写 -> 400
+    const r39c = await call('/api/admin/import', { method: 'POST', headers: { 'content-type': 'application/json', 'x-import-token': IMP_TOKEN }, body: JSON.stringify({ hello: 1 }) }, impEnv);
+    check('T39.3 accounts 缺失 → 400', r39c.status === 400 && r39c.text.includes('invalid blob'), r39c.status + ' ' + r39c.text);
+    // 4.4 先造一条账户 + 暖缓存, 再导入 -> 整体覆盖
+    const realId = await addAccount({ name: 'import-pre', provider: 'custom', base_url: 'https://pre.invalid/v1', api_key: 'pre', priority: 0 });
+    const before = json<any[]>(await call('/api/accounts'));
+    check('T39.4a 导入前账户已存在 + 缓存已暖', before.length >= 1 && before.some((a) => a.id === realId), before.length + ' accounts');
+    const blob = {
+      accounts: [
+        { id: 'imp-1', name: 'imp-a', provider: 'openai', base_url: 'https://api.openai.com/v1', api_key: 'k1', priority: 10, weight: 2 },
+        { id: 'imp-2', name: 'imp-b', provider: 'anthropic', base_url: 'https://api.anthropic.com/v1', api_key: 'k2', priority: 5 },
+      ],
+      settings: { strategy: 'roundrobin', session_duration_hours: '6' },
+      usage: { 'imp-1': { accountId: 'imp-1', window5hStart: 1000, update5hTokens: 42, windowWeeklyStart: 900, updateWeeklyTokens: 7, lastUpdated: 1234 } },
+      requests: [{ id: 'imp-req', timestamp: 2000, method: 'POST', path: '/wire/openai/v1/chat/completions', account_id: 'imp-1', status_code: 200, success: 1, response_time_ms: 12, failover_attempts: 0 }],
+      counters: { requestsTotal: 5, requestsSuccess: 4, requestsFailed: 1, tokensTotal: 99, hourly: {}, perAccount: {} },
+    };
+    const r39d = await call('/api/admin/import', { method: 'POST', headers: { 'content-type': 'application/json', 'x-import-token': IMP_TOKEN }, body: JSON.stringify(blob) }, impEnv);
+    check('T39.4b 导入成功 (覆盖 + 清缓存)', r39d.status === 200 && json<any>(r39d).ok === true && json<any>(r39d).accounts === 2, r39d.status + ' ' + r39d.text);
+    const after = json<any[]>(await call('/api/accounts'));
+    check('T39.4c 导入后账户=导入值 (旧账户被覆盖)', after.length === 2 && after.some((a) => a.id === 'imp-1') && after.some((a) => a.id === 'imp-2'), JSON.stringify(after.map((a) => a.id)));
+    const set39 = json<any>(await call('/api/settings'));
+    check('T39.4d 设置一并导入', set39.strategy === 'roundrobin' && set39.session_duration_hours === '6', JSON.stringify(set39).slice(0, 160));
+    // 4.5 冷启动后从 storage 读回 (证明已持久化)
+    killDO();
+    const cold = json<any[]>(await call('/api/accounts'));
+    check('T39.5 冷启动读回导入数据', cold.length === 2, JSON.stringify(cold.map((a) => a.id)));
+    resetAllCaches(); clearStale();
+  }
 
   // ---------------- 汇总 ----------------
   await stopStubs();

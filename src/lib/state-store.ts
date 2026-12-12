@@ -53,6 +53,20 @@ export class StateStore {
     return j as T;
   }
 
+  /**
+   * 一次性导入完整 state blob (D1 → DO 迁移, 2026-12-13)。
+   * /api/admin/import 鉴权通过后调用; DO 端 import_blob 会整体覆盖 blob 并持久化。
+   */
+  async importBlob(blob: {
+    accounts: Account[];
+    settings?: Record<string, string>;
+    usage?: Record<string, UsageWindow>;
+    requests?: RequestRow[];
+    counters?: any;
+  }): Promise<{ ok: boolean; accounts?: number; error?: string }> {
+    return this.cmd({ cmd: 'import_blob', blob });
+  }
+
   // ---------- 读 ----------
   async stateGet(): Promise<{
     settings: Record<string, string>; accounts: Account[]; usage: Record<string, UsageWindow>;

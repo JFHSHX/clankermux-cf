@@ -11,7 +11,7 @@ binding = "ASSETS"
 
 # Durable Object — 全量状态存储 (替代 D1: 2026-12-12 D1 读配额耗尽事故后迁移)
 # accounts/settings/usage/requests/counters 全在一个 blob, alarm 5s 落盘。
-[[durable_objects]]
+[durable_objects]
 bindings = [
   { name = "STATE_STORE", class_name = "StateStore" },
 ]
@@ -20,6 +20,12 @@ bindings = [
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["StateStore"]
+
+# v3: 删除旧 PoolState 分片 DO (D1 已移除, 熔断/槽位并入 StateStore;
+# 旧 DO 只存内存态熔断, 删除后由新一轮请求重建)
+[[migrations]]
+tag = "v3"
+deleted_classes = ["PoolState"]
 
 # Cron Triggers — 每天凌晨 2:00 UTC 自动清理请求日志 (环形 300 条, 兜底)
 [triggers]

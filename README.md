@@ -172,10 +172,25 @@ export CLOUDFLARE_ACCOUNT_ID=...
 export D1_DATABASE_ID=...
 npm run migrate:d1            # dry-run：打印 accounts/settings/usage/requests 行数与 blob 大小
 npm run migrate:d1 -- --apply # 写 local-test/state-bootstrap.json
-wrangler secret put STATE_BOOTSTRAP --from-file=local-test/state-bootstrap.json
-npm run deploy                # DO 冷启动且存储为空时自动导入
-wrangler secret delete STATE_BOOTSTRAP   # 导入完成后立即删除（内含明文 api_key）
 ```
+
+已上线的 worker（DO 实例已被外部流量持续唤醒，不会 idle 逐出，`seq` 也已被记账写过 >0）不能用
+`STATE_BOOTSTRAP` 冷启动导入 —— `load()` 的导入条件是 `seq === 0 && accounts 为空`。
+改用一次性导入端点 `POST /api/admin/import`（独立鉴权，不碰面板密码）：
+
+```bash
+TOKEN=$(openssl rand -hex 24)
+wrangler secret put STATE_IMPORT_TOKEN   # 粘贴 $TOKEN
+npm run deploy                          # 导入端点只在配置了该 secret 时存在
+curl -X POST https://<domain>/api/admin/import \
+  -H 'content-type: application/json' -H "x-import-token: $TOKEN" \
+  --data @local-test/state-bootstrap.json
+wrangler secret delete STATE_IMPORT_TOKEN
+```
+
+`/api/admin/import` 行为：整体覆盖 DO blob（accounts/settings/usage/requests 环形 300 条/counters）
+并立即落盘 + 清 worker 读缓存；未配置 token 返回 404，token 不符返回 401，blob 无 accounts 返回 400。
+导入后 `wrangler tail` 里应看到 `/wire` 从 503 `no accounts configured` 变成上游响应。
 
 > `state-bootstrap.json` 含明文上游 Key，导入后从工作区删除，不要提交。
 
