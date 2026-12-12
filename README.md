@@ -1,9 +1,6 @@
 # ClankerMux CF
 
-[![Deploy](https://github.com/JFHSHX/clankermux-cf/actions/workflows/deploy.yml/badge.svg)](https://github.com/JFHSHX/clankermux-cf/actions/workflows/deploy.yml)
-
 部署在 Cloudflare Workers 上的多账户 LLM API 网关：统一管理上游 Key 池，提供 OpenAI / Anthropic 兼容代理、故障转移、熔断恢复、并发准入、用量统计和 Web 管理面板。
-
 
 ## 特性
 
@@ -37,7 +34,7 @@
 ## 本地运行
 
 ```bash
-git clone https://github.com/JFHSHX/clankermux-cf.git
+git clone https://github.com/<你的GitHub用户名>/clankermux-cf.git
 cd clankermux-cf
 npm ci
 
@@ -174,13 +171,13 @@ x-admin-token: <DASHBOARD_PASSWORD>
 健康检查：
 
 ```bash
-curl https://jfhshx.us.kg/health
+curl https://clankermux.example.com/health
 ```
 
 OpenAI 兼容代理：
 
 ```bash
-curl https://jfhshx.us.kg/wire/openai/v1/chat/completions \
+curl https://clankermux.example.com/wire/openai/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{
     "model": "gpt-4o",
@@ -191,7 +188,7 @@ curl https://jfhshx.us.kg/wire/openai/v1/chat/completions \
 管理接口（设置密码后）：
 
 ```bash
-curl https://jfhshx.us.kg/api/accounts \
+curl https://clankermux.example.com/api/accounts \
   -H "x-admin-token: $DASHBOARD_PASSWORD"
 ```
 
