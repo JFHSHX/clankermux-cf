@@ -5,6 +5,7 @@ import { Db } from '../lib/db';
 import { buildBalancer } from '../strategies';
 import { Eligibility } from '../strategies/eligibility';
 import { snapshotAll, doResetAll } from '../lib/durable-client';
+import { invalidateSettings, invalidateAccounts } from '../lib/cache';
 import { modelsUrlFor, modelsAuthFor } from '../proxy/proxy';
 import type { Account } from '../types';
 import { crypto } from './_crypto';
@@ -53,6 +54,7 @@ api.put('/settings', async (c) => {
   for (const k of keys) {
     if (body[k] !== undefined) await db.setSetting(k, String(body[k]));
   }
+  invalidateSettings(); // 热路径 settings 缓存失效 — 新策略下一请求即生效
   return c.json({ ok: true });
 });
 
@@ -92,6 +94,7 @@ api.post('/accounts', async (c) => {
     custom_headers: body.custom_headers ? JSON.stringify(body.custom_headers) : null,
     notes: body.notes || null,
   });
+  invalidateAccounts();
   return c.json({ ok: true, id });
 });
 
@@ -119,30 +122,35 @@ api.put('/accounts/:id', async (c) => {
     patch.paused = 0;
   }
   await db.updateAccount(id, patch);
+  invalidateAccounts();
   return c.json({ ok: true });
 });
 
 api.delete('/accounts/:id', async (c) => {
   const db = new Db(c.env.DB);
   await db.deleteAccount(c.req.param('id'));
+  invalidateAccounts();
   return c.json({ ok: true });
 });
 
 api.post('/accounts/:id/pause', async (c) => {
   const db = new Db(c.env.DB);
   await db.pauseAccount(c.req.param('id'), 'manual');
+  invalidateAccounts();
   return c.json({ ok: true });
 });
 
 api.post('/accounts/:id/resume', async (c) => {
   const db = new Db(c.env.DB);
   await db.resumeAccount(c.req.param('id'));
+  invalidateAccounts();
   return c.json({ ok: true });
 });
 
 api.post('/accounts/:id/reset-circuit', async (c) => {
   const db = new Db(c.env.DB);
   await db.resumeAccount(c.req.param('id'));
+  invalidateAccounts();
   return c.json({ ok: true });
 });
 
@@ -324,13 +332,32 @@ async function fetchModelsForAccount(env: Env, acc: Account): Promise<AccountMod
   }
 }
 
+// 单飞: 并发 refresh (含 ?refresh=1 连点) 只放行一次真实上游扇出, 其余复用同一 Promise
+let modelsRefreshInflight: Promise<{ version: number; per_account: AccountModels[]; fetched_at: number }> | null = null;
+
 async function refreshAllModels(env: Env, db: Db): Promise<{ version: number; per_account: AccountModels[]; fetched_at: number }> {
-  const accounts = await db.listAccounts(false);
-  const usable = accounts.filter((a) => a.api_key || a.enc_key);
-  const perAccount = await Promise.all(usable.map((a) => fetchModelsForAccount(env, a)));
-  const result = { version: MODELS_CACHE_VERSION, per_account: perAccount, fetched_at: Date.now() };
-  await db.setSetting(MODELS_CACHE_KEY, JSON.stringify(result));
-  return result;
+  if (modelsRefreshInflight) return modelsRefreshInflight;
+  const run = async () => {
+    const accounts = await db.listAccounts(false);
+    const usable = accounts.filter((a) => a.api_key || a.enc_key);
+    // allSettled: 单个上游拖 15s 超时不拖垮整个面板 (P2)
+    const settled = await Promise.allSettled(usable.map((a) => fetchModelsForAccount(env, a)));
+    const perAccount: AccountModels[] = settled.map((r, i) =>
+      r.status === 'fulfilled'
+        ? r.value
+        : {
+            account: usable[i].name, account_id: usable[i].id, ok: false, models: [], context: {},
+            error: String((r as PromiseRejectedResult).reason ?? 'failed'), fetched_at: Date.now(),
+          },
+    );
+    const result = { version: MODELS_CACHE_VERSION, per_account: perAccount, fetched_at: Date.now() };
+    await db.setSetting(MODELS_CACHE_KEY, JSON.stringify(result));
+    invalidateSettings();
+    return result;
+  };
+  const p = run().finally(() => { modelsRefreshInflight = null; });
+  modelsRefreshInflight = p;
+  return p;
 }
 
 function aggregateModels(data: { version?: number; per_account: AccountModels[]; fetched_at: number }) {

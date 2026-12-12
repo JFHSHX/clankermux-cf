@@ -1,0 +1,22 @@
+name = "clankermux-cf"
+main = "src/index.ts"
+compatibility_date = "2024-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "clankermux"
+database_id = "7a533f99-1e4a-4f1c-9374-6389b89b9956"
+migrations_dir = "schema/migrations"
+
+[durable_objects]
+bindings = [
+  { name = "POOL_STATE", class_name = "PoolState" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PoolState"]
+
+[vars]
+STRATEGY = "fefo"
+TIMEOUT_FIRST_BYTE_SECONDS = "60"

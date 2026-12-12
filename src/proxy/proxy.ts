@@ -11,6 +11,22 @@ import {
   acquireSlot,
   releaseSlot,
 } from '../lib/durable-client';
+import { getAccountsCached, invalidateAccounts } from '../lib/cache';
+
+export interface ProxyOptions {
+  /** 响应返回后仍可执行的上下文 — 落库等非关键工作放这里, 客户端不再等待 */
+  execCtx?: ExecutionContextLike | null;
+  /** 调用方已缓存的账户列表; 未提供则 proxy 内部走 TTL 缓存 */
+  accounts?: Account[];
+  /** 已解析的首字节超时 (ms); 未提供则 proxy 内部读一次 settings */
+  firstByteTimeoutMs?: number;
+  /** 已解析的请求体 (避免二次 JSON.parse) */
+  parsedBody?: unknown;
+}
+
+export interface ExecutionContextLike {
+  waitUntil: (promise: Promise<unknown>) => void;
+}
 
 export interface ProxyResult {
   response: Response;
@@ -150,11 +166,22 @@ export function modelsAuthFor(acc: Account): Record<string, string> {
 
 // 提取请求体 token 数 (仅流式/非流式 JSON 简单估算)
 function estimateTokens(body?: string): { input: number; output: number; cacheRead: number; cacheCreation: number } {
-  const out = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
-  if (!body) return out;
+  if (!body) return { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(body);
-    const messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
+    parsed = JSON.parse(body);
+  } catch {
+    return { input: Math.ceil(body.length / 4), output: 0, cacheRead: 0, cacheCreation: 0 };
+  }
+  return estimateTokensFromParsed(parsed);
+}
+
+/** 已解析请求体的估算入口 (调用方只解析一次, 这里直接复用 — P2) */
+function estimateTokensFromParsed(parsed: unknown): { input: number; output: number; cacheRead: number; cacheCreation: number } {
+  const out = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+  try {
+    const p = parsed as Record<string, any>;
+    const messages = Array.isArray(p?.messages) ? p.messages : [];
     // 粗略: 每 token 约 4 字符
     let chars = 0;
     for (const m of messages) {
@@ -165,13 +192,14 @@ function estimateTokens(body?: string): { input: number; output: number; cacheRe
         }
       }
     }
-    const sys = Array.isArray(parsed?.system)
-      ? parsed.system.map((s: any) => typeof s === 'string' ? s : s?.text ?? '').join('')
-      : typeof parsed?.system === 'string' ? parsed.system : '';
+    const sys = Array.isArray(p?.system)
+      ? p.system.map((s: any) => typeof s === 'string' ? s : s?.text ?? '').join('')
+      : typeof p?.system === 'string' ? p.system : '';
     chars += sys.length;
     out.input = Math.ceil(chars / 4);
   } catch {
-    out.input = Math.ceil((body?.length ?? 0) / 4);
+    /* 结构异常: 按整个请求体长度兜底 */
+    try { out.input = Math.ceil(JSON.stringify(parsed).length / 4); } catch { /* 序列化也失败则不估 */ }
   }
   return out;
 }
@@ -181,10 +209,13 @@ function estimateTokens(body?: string): { input: number; output: number; cacheRe
  */
 export async function proxyRequest(
   env: Env, db: Db, meta: RequestMeta, balancer: LoadBalancer, eligibility: Eligibility,
+  opts: ProxyOptions = {},
 ): Promise<ProxyResult> {
   const started = Date.now();
-  // 先加载全部在用账户
-  const allAccounts = await db.listAccounts(false);
+  // 超时阈值只解析一次 (P1: 移出 failover 循环, 不再每轮重读 settings)
+  const fbtFallback = firstByteTimeoutMs(env, await db.getSetting('timeout_first_byte_seconds'));
+  // 账户列表走 TTL 缓存 (默认 5s): 高频请求下 D1 读降为 ~0, 管理 API 写入即时失效
+  const allAccounts = opts?.accounts ?? (await getAccountsCached(() => db.listAccounts(false)));
   if (allAccounts.length === 0) {
     return finalize(db, meta, null, {
       status: 503, success: false, error: 'no accounts configured', ms: Date.now() - started,
@@ -192,6 +223,8 @@ export async function proxyRequest(
       provider: null,
     });
   }
+  // 用量基线: 一次 IN 查询拿全池用量 (P0b); 请求 token 由 db.addTokens 原子累加,
+  // 读路径不再合并 DO 增量 — 正常请求客户端路径上 0 次 DO 调用 (P1: 无全池串行点)
   await eligibility.warmUsage(allAccounts);
 
   // 选出候选 (按优先级)
@@ -245,7 +278,17 @@ export async function proxyRequest(
     // 避免 workerd fetch 因重复/不匹配的 content-length 丢连接
     const url = buildUpstreamUrl(acc, meta, env);
     const upstreamHeaders = forwardHeaders(meta.header);
-    upstreamHeaders.set('authorization', `Bearer ${acc.api_key}`);
+    // 客户端带来的鉴权头一律剥掉, 换成池内账户凭据。anthropic 账户历史上因
+    // 硬编码 Bearer 头而必然 401 — 这里按 provider 分别注入 (修复 correctness bug)
+    upstreamHeaders.delete('authorization');
+    upstreamHeaders.delete('x-api-key');
+    upstreamHeaders.delete('anthropic-version');
+    if (acc.provider === 'anthropic') {
+      upstreamHeaders.set('x-api-key', acc.api_key ?? '');
+      upstreamHeaders.set('anthropic-version', '2023-06-01');
+    } else {
+      upstreamHeaders.set('authorization', `Bearer ${acc.api_key}`);
+    }
     const init: RequestInit = {
       method: meta.method,
       headers: upstreamHeaders,
@@ -257,7 +300,7 @@ export async function proxyRequest(
     let occurred = 0;
     try {
       const t1 = Date.now();
-      upstreamRes = await fetchWithFirstByteTimeout(url, init, firstByteTimeoutMs(env, await db.getSetting('timeout_first_byte_seconds')));
+      upstreamRes = await fetchWithFirstByteTimeout(url, init, opts?.firstByteTimeoutMs ?? fbtFallback);
       occurred = Date.now() - t1;
     } catch (err: any) {
       const isTimeout = err?.name === 'TimeoutError';
@@ -270,6 +313,7 @@ export async function proxyRequest(
         const until = Date.now() + cooldownMs;
         await circuitBreak(env, acc.id, until, 'first_byte_timeout', 0);
         await db.setRateLimit(acc.id, until, 'first_byte_timeout', consecutive);
+        invalidateAccounts(); // 账户状态变了, 立即使 TTL 缓存失效 (否则 5s 内仍会选到坏 key)
       }
       lastErr = isTimeout ? `timeout: ${err.message}` : `network error: ${err?.message ?? 'unknown'}`;
       if (acc.max_concurrent > 0) await releaseSlot(env, acc.id);
@@ -287,9 +331,10 @@ export async function proxyRequest(
         // 否则后续每个请求都走探测路径 (DO 侧记录被 alarm 清除时白跑一趟)
         if (acc.rate_limited_until <= Date.now()) {
           await db.setRateLimit(acc.id, null, null, 0);
+          invalidateAccounts();
         }
       }
-      const final = await relay(env, db, acc, meta, upstreamRes, decision, started, occurred);
+      const final = await relay(env, db, acc, meta, upstreamRes, decision, started, occurred, opts);
       return { ...final, decision };
     }
 
@@ -306,6 +351,7 @@ export async function proxyRequest(
       await circuitBreak(env, acc.id, until, reason, upstreamRes.status);
       await db.setRateLimit(acc.id, until, reason, (acc.consecutive_rate_limits ?? 0) + 1);
       await db.pauseAccount(acc.id, 'rate_limit');
+      invalidateAccounts(); // 同上: 池内成员变化立即对热路径可见
     }
 
     // 读取错误 body (用于 failover 记录)
@@ -338,93 +384,156 @@ export async function proxyRequest(
 
 /**
  * 转发成功响应 / 流到客户端, 并记录 token 用量。
- * 为保持 LLM 流式响应不被缓冲, 这里不读取 body, 而是:
- *  - 若能拿到用法 (headers + 可选 request 里的 stream_options.include_usage), 用之;
- *  - 否则用请求体估算 input token, output 留 0 (流式精确统计属于增强项)。
  *
- * 注意: 流式响应无法在转发前得知 output token, 因此记录的是"请求侧"估算。
+ * 为保持 LLM 流式响应不被缓冲:
+ *  - JSON: 读完整 body (很小) 后立即重建响应;
+ *  - SSE: 用 TransformStream tee — 字节原样透传给客户端, 统计只做旁路观察,
+ *    首段到达即可转发, 不因记账拖慢 TTFB。
+ *
+ * 记账 (addTokens/touchUsed/recordRequest) 全部挪到响应之后: 通过 opts.execCtx.waitUntil
+ * 异步执行, 客户端不再等待这 3 次 D1 写 (P0a)。usage 用一条原子 UPSERT 累加
+ * (同窗口相加/滚动开窗), 不经过 DO — 客户端等待路径上 0 次 DO 调用 (P1)。
  */
 async function relay(
   env: Env, db: Db, acc: Account, meta: RequestMeta,
   upstreamRes: Response, decision: RouteDecision, started: number, upstreamMs: number,
+  opts: ProxyOptions = {},
 ): Promise<ProxyResult> {
   // 用量来源 1: 上游响应头 (部分提供商提供 x-usage-* 头)
   const usageFromHeaders = parseUsageFromHeaders(upstreamRes.headers);
-  // 用量来源 2: 非流式 JSON 响应 — 解析 body 里的 usage 字段 (OpenAI/Anthropic 标准位置)
-  let usageFromBody: { input?: number; output?: number; cacheRead?: number; cacheCreation?: number } = {};
-  let bufferedBody: string | null = null;
   const contentType = upstreamRes.headers.get('content-type') ?? '';
-  if (contentType.includes('application/json') && !contentType.includes('event-stream')) {
+  const isJson = contentType.includes('application/json') && !contentType.includes('event-stream');
+
+  // 后台记账调度器: 有 execCtx (waitUntil) 就走响应后异步; 否则退回同步执行 (本地测试兜底)
+  const schedule = (p: Promise<unknown>) => {
+    if (opts.execCtx?.waitUntil) opts.execCtx.waitUntil(p);
+    else void p.catch(() => {});
+  };
+  // 用量三源合并: 响应体 usage > 响应头 > 请求体估算
+  const pick = (a?: number, b?: number, c?: number) => a ?? b ?? c ?? 0;
+  const estimate = () =>
+    opts.parsedBody !== undefined ? estimateTokensFromParsed(opts.parsedBody) : estimateTokens(meta.body);
+
+  /** 只记账一次 (JSON 解析完成 / 流式 flush 各触发一次, done 标记防重入) */
+  let done = false;
+  const record = (fromBody: { input?: number; output?: number; cacheRead?: number; cacheCreation?: number } = {}) => {
+    if (done) return;
+    done = true;
+    const est = estimate();
+    const tokens = {
+      input: pick(fromBody.input, usageFromHeaders.input, est.input),
+      output: pick(fromBody.output, usageFromHeaders.output, 0),
+      cacheRead: pick(fromBody.cacheRead, usageFromHeaders.cacheRead, 0),
+      cacheCreation: pick(fromBody.cacheCreation, usageFromHeaders.cacheCreation, 0),
+    };
+    const total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheCreation;
+    schedule(recordAccounting(env, db, acc, meta, decision, started, upstreamRes.status, tokens, total));
+  };
+
+  // ---- 分支 1: 非流式 JSON — 读完 body 精确统计 (body 本身很小) ----
+  if (isJson) {
+    let bufferedBody: string | null = null;
     try {
       bufferedBody = await upstreamRes.text();
       const j = JSON.parse(bufferedBody);
-      const u = j?.usage ?? j?.usage_metadata ?? j?.[0]?.usage; // OpenAI / Anthropic / 流式尾包兜底
+      const u = j?.usage ?? j?.usage_metadata ?? j?.[0]?.usage; // OpenAI / Anthropic
       if (u) {
-        usageFromBody = {
+        record({
           input: u.prompt_tokens ?? u.input_tokens,
           output: u.completion_tokens ?? u.output_tokens,
           cacheRead: u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens,
           cacheCreation: u.cache_creation_input_tokens,
-        };
-      }
-    } catch { /* 解析失败则回退估算 */ }
+        });
+      } else record();
+    } catch {
+      if (bufferedBody === null) bufferedBody = ''; // body 读失败仍要给出可转发的响应
+      record();
+    }
+    const outHeaders = new Headers(upstreamRes.headers);
+    outHeaders.delete('set-cookie');
+    outHeaders.delete('content-encoding');
+    outHeaders.delete('content-length');
+    return {
+      response: new Response(bufferedBody, { status: upstreamRes.status, headers: outHeaders }),
+      upstreamMs, decision,
+    };
   }
-  // 用量来源 3: 请求体估算 input
-  const est = estimateTokens(meta.body);
 
-  const pick = (a?: number, b?: number, c?: number) => a ?? b ?? c ?? 0;
-  const tokens = {
-    input: pick(usageFromBody.input, usageFromHeaders.input, est.input),
-    output: pick(usageFromBody.output, usageFromHeaders.output, 0),
-    cacheRead: pick(usageFromBody.cacheRead, usageFromHeaders.cacheRead, 0),
-    cacheCreation: pick(usageFromBody.cacheCreation, usageFromHeaders.cacheCreation, 0),
-  };
-  const total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheCreation;
+  // ---- 分支 2: 流式 — tee 透传, 旁路累计 SSE 尾部 usage ----
+  const upstreamBody = upstreamRes.body;
+  if (!upstreamBody) {
+    record();
+    const outHeaders = new Headers(upstreamRes.headers);
+    outHeaders.delete('set-cookie');
+    return { response: new Response(null, { status: upstreamRes.status, headers: outHeaders }), upstreamMs, decision };
+  }
 
-  // 更新 D1 用量窗口 (5h / 7d)
-  const u = await db.getUsage(acc.id);
-  const now = Date.now();
-  const fiveH = 5 * 3600 * 1000;
-  const winStart = u?.window5hStart && now - u.window5hStart < fiveH ? u.window5hStart : now;
-  const weeklyStart = u?.windowWeeklyStart && now - u.windowWeeklyStart < 7 * 24 * 3600 * 1000 ? u.windowWeeklyStart : now;
-  await db.upsertUsage({
-    accountId: acc.id,
-    window5hStart: winStart,
-    update5hTokens: (winStart === now ? 0 : u?.update5hTokens ?? 0) + total,
-    windowWeeklyStart: weeklyStart,
-    updateWeeklyTokens: (weeklyStart === now ? 0 : u?.updateWeeklyTokens ?? 0) + total,
-    lastUpdated: now,
+  let sseBuf = '';
+  let sseDone = false;
+  const tee = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk); // 原样透传, 零缓冲延迟
+      try {
+        sseBuf += new TextDecoder().decode(chunk, { stream: true });
+      } catch { /* decode 失败不影响转发 */ }
+    },
+    async flush() {
+      if (sseDone) return;
+      sseDone = true;
+      // SSE 尾部 usage: OpenAI stream_options.include_usage / Anthropic 末块
+      let from: { input?: number; output?: number; cacheRead?: number; cacheCreation?: number } = {};
+      try {
+        for (const line of sseBuf.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          const u = JSON.parse(payload)?.usage;
+          if (u) {
+            from = {
+              input: u.prompt_tokens ?? u.input_tokens ?? from.input,
+              output: u.completion_tokens ?? u.output_tokens ?? from.output,
+              cacheRead: u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? from.cacheRead,
+              cacheCreation: u.cache_creation_input_tokens ?? from.cacheCreation,
+            };
+          }
+        }
+      } catch { /* 解析失败回退估算 */ }
+      record(from);
+    },
   });
 
-  await db.touchUsed(acc.id, acc.request_count + 1);
+  const outHeaders = new Headers(upstreamRes.headers);
+  outHeaders.delete('set-cookie');
+  return {
+    response: new Response(upstreamBody.pipeThrough(tee), { status: upstreamRes.status, headers: outHeaders }),
+    upstreamMs, decision,
+  };
+}
 
-  // 记录请求
+/**
+ * 响应后的记账: usage 一条原子 UPSERT (同窗口累加/滚动开窗, 并发无丢失更新);
+ * 请求计数原子自增; 请求日志落库。全部不在客户端等待路径上。
+ */
+async function recordAccounting(
+  env: Env, db: Db, acc: Account, meta: RequestMeta, decision: RouteDecision,
+  started: number, status: number,
+  tokens: { input: number; output: number; cacheRead: number; cacheCreation: number }, total: number,
+): Promise<void> {
+  const now = Date.now();
+  try { await db.addTokens(acc.id, total, now); } catch (e) { console.error('[usage] addTokens failed', e); }
+  try { await db.touchUsedIncr(acc.id); } catch { /* 计数失败不致命 */ }
   await db.recordRequest({
     id: crypto.randomUUID(), timestamp: started, method: meta.method, path: meta.path,
     account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
-    actual_model: usageFromHeaders.actualModel ?? meta.requestedModel, status_code: upstreamRes.status, success: 1,
-    error_message: null, response_time_ms: Date.now() - started, failover_attempts: 0,
+    actual_model: meta.requestedModel, status_code: status, success: 1,
+    error_message: null, response_time_ms: now - started, failover_attempts: 0,
     prompt_tokens: tokens.input, completion_tokens: tokens.output,
     cache_read_tokens: tokens.cacheRead, cache_creation_tokens: tokens.cacheCreation,
     total_tokens: total, api_key_id: meta.sourceApiKey ?? null,
     strategy: meta.strategy, decision: decision.decision, affinity_key: meta.affinityKey ?? null,
   });
-
-  // 中继响应 (保留头部, 移除 hop-by-hop 头)。
-  // 非流式 JSON 已被读取用于统计 usage, 用缓冲内容重建; 流式保持零缓冲透传。
-  const outHeaders = new Headers(upstreamRes.headers);
-  outHeaders.delete('set-cookie');
-  if (bufferedBody !== null) {
-    // body 已解压重建 — 旧的编码/长度头不再成立
-    outHeaders.delete('content-encoding');
-    outHeaders.delete('content-length');
-  }
-  const finalResp = new Response(bufferedBody ?? upstreamRes.body, {
-    status: upstreamRes.status,
-    headers: outHeaders,
-  });
-  return { response: finalResp, upstreamMs, decision };
 }
+
 
 // 从响应头提取用量 (避免缓冲流)
 const USAGE_HEADER = /x[-_]?usage|anthropic[-_]usage|cf[-_]?usage/i;
@@ -475,4 +584,4 @@ async function finalize(
   return { response: resp };
 }
 
-export { buildUpstreamUrl, estimateTokens };
+export { buildUpstreamUrl, estimateTokens, firstByteTimeoutMs };

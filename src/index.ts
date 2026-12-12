@@ -11,6 +11,8 @@ import { buildBalancer } from './strategies';
 import { Eligibility } from './strategies/eligibility';
 import { proxyRequest } from './proxy/proxy';
 import { api } from './api';
+import { getSettingsCached } from './lib/cache';
+import { firstByteTimeoutMs } from './proxy/proxy';
 import type { RequestMeta, LoadBalancingStrategy } from './types';
 
 type Bindings = { Bindings: Env };
@@ -77,13 +79,14 @@ function getBalancer(strategy: LoadBalancingStrategy, sessionHours: number) {
 
 // 代理处理器工厂
 function handleWire(provider: 'openai' | 'anthropic') {
+  // Hono 只会传 (c, next); executionCtx 从 c.executionCtx 取 (fetch(req, env, execCtx) 时可用)
   return async (c: any) => {
     const env: Env = c.env;
     const req: Request = c.req.raw;
     const db = new Db(env.DB);
 
-    // 读取轮换策略设置
-    const settings = await db.getAllSettings();
+    // 读取轮换策略设置 (TTL 缓存, 默认 3s; 管理面板写入即时失效)
+    const settings = await getSettingsCached(() => db.getAllSettings());
     const strategy = (settings.strategy ?? env.STRATEGY ?? 'fefo') as LoadBalancingStrategy;
     const sessionHours = Number(settings.session_duration_hours ?? 5);
     const budget5h = Number(settings.fefo_budget_5h ?? 500_000);
@@ -94,13 +97,14 @@ function handleWire(provider: 'openai' | 'anthropic') {
     const balancer = getBalancer(strategy, sessionHours);
     const eligibility = new Eligibility(db, { budget5h, budgetWeekly });
 
-    // 组装请求元数据
+    // 组装请求元数据 — body 只解析一次, 复用给估算与 requestedModel (P2)
     const body = req.method === 'GET' || req.method === 'HEAD' ? '' : await req.text();
-    let requestedModel: string | null = null;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(body);
-      requestedModel = parsed?.model || parsed?.model_id || parsed?.modelID || null;
+      parsed = JSON.parse(body);
     } catch { /* 非 JSON 或空 */ }
+    const requestedModel =
+      ((parsed as any)?.model || (parsed as any)?.model_id || (parsed as any)?.modelID || null) as string | null;
 
     // affinity key: 来源 proxy key / 项目
     const sourceApiKey = req.headers.get('x-clankermux-key') ?? null;
@@ -116,7 +120,11 @@ function handleWire(provider: 'openai' | 'anthropic') {
       affinityKey: sourceApiKey,
     };
 
-    const result = await proxyRequest(env, db, meta, balancer, eligibility);
+    const result = await proxyRequest(env, db, meta, balancer, eligibility, {
+      execCtx: c.executionCtx ?? null,
+      parsedBody: parsed,
+      firstByteTimeoutMs: firstByteTimeoutMs(env, settings.timeout_first_byte_seconds),
+    });
     return result.response;
   };
 }

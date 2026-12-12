@@ -21,3 +21,8 @@ vite.config.ts.*.tmp*
 .env
 .env.*
 !.env.example
+
+# local test build + local workerd dry-run artifacts
+local-test/.build/
+tmp-dry/
+usage-check.sql

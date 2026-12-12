@@ -6,14 +6,12 @@
 //     必须住在 DO 里 (Worker 无状态, 每次请求可能是新实例)。
 //  2. 单飞探测 (single-flight): 当某账户熔断期结束, 只允许一个探测请求去验证
 //     它是否已恢复, 避免并发客户端在 cooldown 到期瞬间一起轰击上游。
-//  3. 用量/利用率快照: FEFO 需要的有效利用率计数。D1 存持久值, DO 内存维护
-//     高速计数以减少 D1 写放大。
-//  4. 并发准入 (max_concurrent): 限制单账户同时在途请求数; 0 = 不限。
+//  3. 并发准入 (max_concurrent): 限制单账户同时在途请求数; 0 = 不限。
 //
-// 分片: 单 key 池规模小 (几十个 key), 用一个 DO 实例持有全部状态即可。
-// 若未来账户量大, 可按 accountId 哈希分片多个 DO generic 实例, 这里保留单一
-// 实例的简单实现 (single-instance DO, Cloudflare 保证同 key 串行执行)。
-
+// 分片 (P1): 由 durable-client 以固定名实例化 16 次 (pool-a..pool-p),
+// 按 accountId 哈希分片。同 key 串行仍由 Cloudflare 保证, 但不同分片互不排队 —
+// acquire_slot / try_probe / circuit_break 不再全池串行。
+// 用量记账不在 DO: 见 lib/db.ts addTokens (响应后一条原子 UPSERT)。
 import type { DurableObjectState } from '@cloudflare/workers-types';
 
 // 请求/响应内部协议 — 用 fetch 到 DO, body 携带子命令
@@ -39,13 +37,12 @@ interface CircuitState {
 export class PoolState {
   private state: DurableObjectState;
   private circuits = new Map<string, CircuitState>();
-  // 内存用量计数器: accountId -> { 5h token 累加, 5h 窗口起点 }
-  private usage = new Map<string, { winStart: number; tokens: number }>();
-  private static WIN_5H = 5 * 3600 * 1000;
   private static PROBE_TIMEOUT_MS = 30_000;
 
+  private env: unknown;
   constructor(state: DurableObjectState, env: unknown) {
     this.state = state;
+    this.env = env;
     // 从持久 KV 恢复熔断状态 (DO 重启后不丢失)
     void state.blockConcurrencyWhile(async () => {
       const stored = await this.state.storage.get<Record<string, CircuitState>>('circuits');
@@ -147,11 +144,10 @@ export class PoolState {
         for (const [k, v] of target) {
           if (v) out[k] = { ...v };
         }
-        return json({ circuits: out, usage: Object.fromEntries(this.usage) });
+        return json({ circuits: out });
       }
       case 'reset_all': {
         this.circuits.clear();
-        this.usage.clear();
         this.persist();
         return json({ ok: true });
       }
@@ -160,8 +156,8 @@ export class PoolState {
     }
   }
 
-  // alarm: cooldown 到期自动触发。这里我们不需要额外动作, 因为 Worker 侧在选择
-  // 账户时已经会查询 DO 状态; alarm 主要用于清空过时 min 状态 + 触发 probing 重置。
+  // alarm: cooldown 到期自动触发。清空过时熔断状态 + 触发 probing 重置;
+  // 再重新排下一次 alarm 到最近的未来到期项。
   async alarm(): Promise<void> {
     const now = Date.now();
     let changed = false;

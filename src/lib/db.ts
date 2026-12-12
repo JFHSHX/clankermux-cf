@@ -2,6 +2,18 @@
 import type { D1Database, D1Result } from '@cloudflare/workers-types';
 import type { Account, UsageWindow } from '../types';
 
+// usage 行 (snake_case) -> UsageWindow (camelCase)
+function mapUsageRow(r: any): UsageWindow {
+  return {
+    accountId: r.account_id,
+    window5hStart: r.window_5h_start ?? null,
+    update5hTokens: r.update_5h_tokens ?? 0,
+    windowWeeklyStart: r.window_weekly_start ?? null,
+    updateWeeklyTokens: r.update_weekly_tokens ?? 0,
+    lastUpdated: r.last_updated ?? null,
+  };
+}
+
 export class Db {
   constructor(private db: D1Database) {}
 
@@ -78,6 +90,18 @@ export class Db {
 
   async softDeleteAccount(id: string): Promise<void> {
     await this.db.prepare('UPDATE accounts SET disabled = 1 WHERE id = ?').bind(id).run();
+  }
+
+  /** 请求计数原子自增 — 不依赖调用方持有的 request_count (缓存账户下会丢更新) */
+  async touchUsedIncr(id: string): Promise<void> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `UPDATE accounts SET last_used = ?, request_count = COALESCE(request_count, 0) + 1,
+         total_requests = total_requests + 1, session_request_count = session_request_count + 1 WHERE id = ?`,
+      )
+      .bind(now, id)
+      .run();
   }
 
   async touchUsed(id: string, requestCount: number): Promise<void> {
@@ -163,8 +187,22 @@ export class Db {
 
   // ---------- usage ----------
   async getUsage(accountId: string): Promise<UsageWindow | null> {
-    const res = await this.db.prepare('SELECT * FROM usage WHERE account_id = ?').bind(accountId).first<UsageWindow>();
-    return res ?? null;
+    const res = await this.db.prepare('SELECT * FROM usage WHERE account_id = ?').bind(accountId).first<any>();
+    return res ? mapUsageRow(res) : null;
+  }
+
+  // 批量读用量 (P0b): 一次 IN 查询替代每账户一次 SELECT,
+  // 把 N 次 D1 读压成 1 次 — 账户数越多收益越大
+  async getUsageMany(accountIds: string[]): Promise<Map<string, UsageWindow>> {
+    const out = new Map<string, UsageWindow>();
+    if (accountIds.length === 0) return out;
+    for (let i = 0; i < accountIds.length; i += 100) {
+      const chunk = accountIds.slice(i, i + 100);
+      const placeholders = chunk.map(() => '?').join(',');
+      const res = await this.db.prepare(`SELECT * FROM usage WHERE account_id IN (${placeholders})`).bind(...chunk).all<any>();
+      for (const r of res.results ?? []) out.set(r.account_id, mapUsageRow(r));
+    }
+    return out;
   }
 
   async upsertUsage(u: UsageWindow): Promise<void> {
@@ -180,6 +218,32 @@ export class Db {
            last_updated = excluded.last_updated`,
       )
       .bind(u.accountId, u.window5hStart, u.update5hTokens, u.windowWeeklyStart, u.updateWeeklyTokens, u.lastUpdated)
+      .run();
+  }
+
+  /**
+   * 原子累加 token 用量 — 一条 UPSERT 完成, 不依赖 DO 内存或读-改-写:
+   *  - 同一 5h 窗口: update_5h_tokens / update_weekly_tokens 累加
+   *  - 窗口已滚动: 以 excluded 值开新窗
+   * 并发请求下无丢失更新。用量基线读由 warmUsage 的批量 SELECT 负责 (P0b),
+   * 写由 waitUntil 移出客户端等待路径 (P0a); 每请求 1 次 D1 写换来客户端路径 0 次
+   * DO 调用 — 消除了单 DO 实例的全池串行点 (P1)。
+   */
+  async addTokens(id: string, tokens: number, now: number): Promise<void> {
+    if (tokens <= 0) return;
+    const fiveH = 5 * 3600 * 1000;
+    const weekly = 7 * 24 * 3600 * 1000;
+    await this.db
+      .prepare(
+        `INSERT INTO usage (account_id, window_5h_start, update_5h_tokens, window_weekly_start, update_weekly_tokens, last_updated) VALUES (?, ?, ?, ?, ?, ?)`
+        + ` ON CONFLICT(account_id) DO UPDATE SET`
+        + ` update_5h_tokens = CASE WHEN usage.window_5h_start = excluded.window_5h_start THEN usage.update_5h_tokens + excluded.update_5h_tokens ELSE excluded.update_5h_tokens END,`
+        + ` window_5h_start = excluded.window_5h_start,`
+        + ` update_weekly_tokens = CASE WHEN usage.window_weekly_start = excluded.window_weekly_start THEN usage.update_weekly_tokens + excluded.update_weekly_tokens ELSE excluded.update_weekly_tokens END,`
+        + ` window_weekly_start = excluded.window_weekly_start,`
+        + ` last_updated = excluded.last_updated`,
+      )
+      .bind(id, Math.floor(now / fiveH) * fiveH, tokens, Math.floor(now / weekly) * weekly, tokens, now)
       .run();
   }
 
