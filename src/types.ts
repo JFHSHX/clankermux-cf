@@ -31,6 +31,28 @@ export interface Account {
   disabled: number;
 }
 
+// 下游 API Key (key 模块): 随机生成, 可限制可用模型 / 每分钟请求数 / token 用量 (缓存不计)
+export interface ApiKey {
+  id: string;
+  /** 随机凭据 (形如 cmk-<32 位 base62>); 列表接口一律脱敏, 只在创建时返回一次明文 */
+  key: string;
+  name: string;
+  created_at: number;
+  disabled: number;
+  /** 允许使用的模型白名单; null = 不限制 */
+  allowed_models: string[] | null;
+  /** 每分钟请求数上限 (滑动窗口); 0 = 不限 */
+  rpm_limit: number;
+  /** token 用量上限 (不含缓存读取 token); 0 = 不限 */
+  token_quota: number;
+  /** 累计计费用量 (不含缓存读取) */
+  tokens_used: number;
+  /** 累计成功请求数 */
+  requests_used: number;
+  last_used: number | null;
+  notes: string | null;
+}
+
 // 转发请求的元数据
 export interface RequestMeta {
   path: string;
@@ -39,6 +61,8 @@ export interface RequestMeta {
   project?: string | null;
   affinityKey?: string | null;
   sourceApiKey?: string | null; // 下游 proxy key
+  /** 下游 API Key 命中后的 key id (日志/记账用; 不落原始明文) */
+  keyId?: string | null;
   header: Headers;
   body: string;
   strategy: LoadBalancingStrategy;

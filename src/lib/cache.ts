@@ -27,6 +27,27 @@ function logStale(what: string, err: unknown): void {
   }
 }
 
+const KEYS_TTL_MS = 3_000;
+let keysEntry: CacheEntry<any[]> | null = null;
+let lastGoodKeys: any[] | null = null;
+
+export function invalidateKeys(): void { keysEntry = null; }
+
+/** keys 全量读缓存 (3s TTL + serve-stale; worker 侧只用于按 key 值查表) */
+export async function getKeysCached(load: () => Promise<any[]>, ttl = KEYS_TTL_MS): Promise<any[]> {
+  const now = Date.now();
+  if (keysEntry && keysEntry.expiresAt > now) return keysEntry.value.map((k) => ({ ...k }));
+  try {
+    const value = await load();
+    keysEntry = { value, expiresAt: now + ttl };
+    lastGoodKeys = value;
+    return value.map((k) => ({ ...k }));
+  } catch (err) {
+    if (lastGoodKeys) { logStale('keys', err); return lastGoodKeys.map((k) => ({ ...k })); }
+    throw err;
+  }
+}
+
 export function invalidateSettings(): void { settingsEntry = null; }
 export function invalidateAccounts(): void { accountsActiveEntry = null; accountsAllEntry = null; }
 

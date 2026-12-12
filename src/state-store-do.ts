@@ -9,7 +9,8 @@
 //   - 429/超时处置 1 个命令 (penalize): 熔断 + 账户字段一起改
 //   - 免费版 DO 配额 (SQLite 存储): 行读 ~1-3k/天, 行写 ~17k/天, DO 请求 <20k/天, 存储 <1MB
 import type { Env } from './env.d';
-import type { Account, UsageWindow } from './types';
+import type { Account, ApiKey, UsageWindow } from './types';
+import { RPM_WINDOW_MS } from './lib/api-keys';
 
 export const BLOB_KEY = 'state';
 export const BLOB_VERSION = 1;
@@ -66,6 +67,10 @@ export interface StateBlob {
   usage: Record<string, UsageWindow>;
   requests: RequestRow[];
   counters: StateCounters;
+  /** 下游 API Key (key 模块); 兼容旧 blob: load 时归一为 [] */
+  keys: ApiKey[];
+  /** keyId → RPM 滑动窗口时间戳 (仅保留最近 60s); 持久化以跨冷启动 */
+  keyWindows: Record<string, number[]>;
 }
 
 export interface CircuitEntry { until: number; reason: string; status: number; probing: boolean; inFlight: number }
@@ -74,6 +79,7 @@ function emptyBlob(): StateBlob {
   return {
     version: BLOB_VERSION, seq: 0,
     accounts: [], settings: {}, usage: {}, requests: [],
+    keys: [], keyWindows: {},
     counters: { requestsTotal: 0, requestsSuccess: 0, requestsFailed: 0, tokensTotal: 0, hourly: {}, perAccount: {} },
   };
 }
@@ -129,6 +135,10 @@ export class StateStore {
       // 版本不匹配: 保留旧数据外壳但结构按当前版本重建, 避免运行时报错
       this.blob = { ...emptyBlob(), accounts: stored.accounts ?? [], settings: stored.settings ?? {} };
     }
+    // key 模块兼容: v1 blob 没有 keys/keyWindows 字段, 读出后归一 (不升 BLOB_VERSION,
+    // 避免线上版本迁移分支把 accounts/settings 之外的数据丢掉)
+    if (!Array.isArray(this.blob.keys)) this.blob.keys = [];
+    if (!this.blob.keyWindows || typeof this.blob.keyWindows !== 'object') this.blob.keyWindows = {};
     // 首次部署 bootstrap: secret STATE_BOOTSTRAP (迁移脚本写入的 blob JSON)
     if (this.blob.seq === 0 && this.blob.accounts.length === 0 && this.env?.STATE_BOOTSTRAP) {
       try {
@@ -138,6 +148,7 @@ export class StateStore {
             version: BLOB_VERSION, seq: 1,
             accounts: imported.accounts, settings: imported.settings ?? {},
             usage: imported.usage ?? {}, requests: imported.requests ?? [],
+            keys: imported.keys ?? [], keyWindows: imported.keyWindows ?? {},
             counters: imported.counters ?? emptyBlob().counters,
           };
           console.log('[StateStore] imported bootstrap blob:', this.blob.accounts.length, 'accounts');
@@ -244,7 +255,7 @@ export class StateStore {
   private async handle(cmd: string, body: any): Promise<any> {
     switch (cmd) {
       case 'state_get':
-        return { settings: this.blob.settings, accounts: this.blob.accounts, usage: this.blob.usage, requests: this.blob.requests, counters: this.blob.counters, version: this.blob.version, seq: this.blob.seq };
+        return { settings: this.blob.settings, accounts: this.blob.accounts, usage: this.blob.usage, requests: this.blob.requests, counters: this.blob.counters, keys: this.blob.keys, version: this.blob.version, seq: this.blob.seq };
 
       case 'mutate': {
         for (const op of body.ops ?? []) this.applyOp(op);
@@ -266,6 +277,16 @@ export class StateStore {
           accRow.last_used = at;
           accRow.request_count = (accRow.request_count ?? 0) + 1;
           accRow.total_requests = (accRow.total_requests ?? 0) + 1;
+        }
+        const keyId = body.keyId ? String(body.keyId) : null;
+        const keyTokens = Math.max(0, Number(body.keyTokens ?? 0));
+        if (keyId) {
+          const k = this.blob.keys.find((x) => x.id === keyId);
+          if (k) {
+            k.tokens_used = (k.tokens_used ?? 0) + keyTokens;
+            k.requests_used = (k.requests_used ?? 0) + 1;
+            k.last_used = at;
+          }
         }
         if (entry) {
           this.blob.requests.push(entry);
@@ -362,6 +383,30 @@ export class StateStore {
         return { ok: true };
       }
 
+      // key 模块: RPM 滑动窗口 + token 配额原子准入 (一次 DO 调用; 失败即拒绝,
+      // 不消耗配额 — 拒绝的请求不计入请求数/用量)
+      case 'key_admit': {
+        const id = String(body.id);
+        const now = Number(body.now ?? Date.now());
+        const k = this.blob.keys.find((x) => x.id === id);
+        if (!k) return { ok: false, reason: 'key_not_found' };
+        const rpmLimit = Number(k.rpm_limit ?? 0);
+        const quota = Number(k.token_quota ?? 0);
+        let win = this.blob.keyWindows[id] ?? [];
+        win = win.filter((ts) => ts > now - RPM_WINDOW_MS);
+        const used = win.length;
+        if (rpmLimit > 0 && used >= rpmLimit) {
+          this.blob.keyWindows[id] = win;
+          const oldest = win.length > 0 ? Math.min(...win) : now;
+          return { ok: false, reason: 'rate_limited', used, retryAfterMs: Math.max(1_000, oldest + RPM_WINDOW_MS - now) };
+        }
+        if (quota > 0 && (k.tokens_used ?? 0) >= quota) {
+          return { ok: false, reason: 'quota_exceeded', tokensUsed: k.tokens_used ?? 0 };
+        }
+        win.push(now);
+        this.blob.keyWindows[id] = win;
+        return { ok: true, used: used + 1 };
+      }
       case 'snapshot':
         return { circuits: Object.fromEntries(this.circuits), version: this.blob.version, seq: this.blob.seq };
 
@@ -380,6 +425,7 @@ export class StateStore {
             accounts: imported.accounts, settings: imported.settings ?? {},
             usage: imported.usage ?? {}, requests: imported.requests ?? [],
             counters: imported.counters ?? emptyBlob().counters,
+            keys: imported.keys ?? [], keyWindows: imported.keyWindows ?? {},
           };
           await this.persist();
           return { ok: true, accounts: this.blob.accounts.length };
@@ -449,6 +495,37 @@ export class StateStore {
       case 'reset_counters':
         this.blob.counters = emptyBlob().counters;
         break;
+      case 'upsert_key': {
+        const k = op.key as ApiKey;
+        const i = this.blob.keys.findIndex((x) => x.id === k.id);
+        const fullKey: ApiKey = {
+          id: k.id, key: k.key, name: k.name ?? '', created_at: k.created_at ?? Date.now(),
+          disabled: k.disabled ?? 0, allowed_models: k.allowed_models ?? null,
+          rpm_limit: Number(k.rpm_limit ?? 0), token_quota: Number(k.token_quota ?? 0),
+          tokens_used: Number(k.tokens_used ?? 0), requests_used: Number(k.requests_used ?? 0),
+          last_used: k.last_used ?? null, notes: k.notes ?? null,
+        };
+        if (i >= 0) this.blob.keys[i] = { ...this.blob.keys[i], ...fullKey };
+        else this.blob.keys.push(fullKey);
+        break;
+      }
+      case 'patch_key': {
+        const i = this.blob.keys.findIndex((x) => x.id === op.id);
+        if (i >= 0) Object.assign(this.blob.keys[i], op.patch ?? {});
+        break;
+      }
+      case 'delete_key': {
+        const i = this.blob.keys.findIndex((x) => x.id === op.id);
+        if (i >= 0) this.blob.keys.splice(i, 1);
+        delete this.blob.keyWindows[String(op.id)];
+        break;
+      }
+      case 'reset_key_usage': {
+        const i = this.blob.keys.findIndex((x) => x.id === op.id);
+        if (i >= 0) { this.blob.keys[i].tokens_used = 0; this.blob.keys[i].requests_used = 0; }
+        delete this.blob.keyWindows[String(op.id)];
+        break;
+      }
       default:
         console.error('[StateStore] unknown op', op?.op);
     }

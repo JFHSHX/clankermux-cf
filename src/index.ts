@@ -13,6 +13,7 @@ import { proxyRequest } from './proxy/proxy';
 import { api } from './api';
 import { loadSettings, loadAccounts } from './lib/degraded';
 import { firstByteTimeoutMs } from './proxy/proxy';
+import { isModelAllowed } from './lib/api-keys';
 import type { RequestMeta, LoadBalancingStrategy } from './types';
 
 type Bindings = { Bindings: Env };
@@ -98,6 +99,8 @@ function handleWire(provider: 'openai' | 'anthropic') {
     const balancer = getBalancer(strategy, sessionHours);
     // 熔断总开关 (永不熔断模式): 默认开; 设置页 / CIRCUIT_BREAKER_MODE 可关。
     // 关掉后代理不写 paused/rate_limited_until, 账户永不因上游失败被隔离。
+    const authBearer = (req.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
+
     const circuitBreaker = (settings.circuit_breaker_mode ?? env.CIRCUIT_BREAKER_MODE ?? 'on') !== 'off';
     const eligibility = new Eligibility(store, { budget5h, budgetWeekly, circuitBreaker });
 
@@ -110,14 +113,59 @@ function handleWire(provider: 'openai' | 'anthropic') {
     const requestedModel =
       ((parsed as any)?.model || (parsed as any)?.model_id || (parsed as any)?.modelID || null) as string | null;
 
+    // ---------- key 模块: 下游 API Key 强制 ----------
+    // 凭据入口: x-clankermux-key (兼容 Authorization: Bearer cmk-... — 生成 key 的固定前缀,
+    // 不会误吃其他鉴权头)。命中 key 才校验: 模型白名单 / RPM / token 配额 (缓存 token 不计)。
+    // 只认「生成的」key (cmk- 前缀): 旧行为里 x-clankermux-key 也用作亲和键,
+    // 直接放行任意字符串 (T1-T7 的 openaiBody 就带 'affinity-test'), 否则老请求全 401。
+    const rawHeader = req.headers.get('x-clankermux-key');
+    const keyRaw = (rawHeader && rawHeader.startsWith('cmk-') ? rawHeader : null)
+      ?? (authBearer?.startsWith('cmk-') ? authBearer : null);
+    let keyId: string | null = null;
+    const required = (settings.api_key_required ?? 'false') !== 'false';
+    if (keyRaw || required) {
+      const keys = await store.listKeys();
+      const hit = keyRaw ? keys.find((k) => k.key === keyRaw) : null;
+      if (!hit) {
+        return new Response(JSON.stringify({ error: 'invalid api key' }), {
+          status: 401, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (hit.disabled) {
+        return new Response(JSON.stringify({ error: 'api key disabled' }), {
+          status: 403, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (!isModelAllowed(hit.allowed_models, requestedModel)) {
+        return new Response(JSON.stringify({
+          error: 'model not allowed',
+          allowed: hit.allowed_models ?? [],
+          requested: requestedModel,
+        }), { status: 403, headers: { 'content-type': 'application/json' } });
+      }
+      // 有限额才打 DO (无限制 = 零额外成本)
+      if ((hit.rpm_limit ?? 0) > 0 || (hit.token_quota ?? 0) > 0) {
+        const admitted = await store.admitKey(hit.id);
+        if (!admitted.ok) {
+          const status = admitted.reason === 'quota_exceeded' ? 429 : 429;
+          return new Response(JSON.stringify({
+            error: admitted.reason,
+            retry_after: Math.ceil((admitted.retryAfterMs ?? 60_000) / 1000),
+          }), { status, headers: { 'content-type': 'application/json', 'retry-after': String(Math.ceil((admitted.retryAfterMs ?? 60_000) / 1000)) } });
+        }
+      }
+      keyId = hit.id;
+    }
+
     // affinity key: 来源 proxy key / 项目
-    const sourceApiKey = req.headers.get('x-clankermux-key') ?? null;
+    const sourceApiKey = keyRaw ?? req.headers.get('x-clankermux-key') ?? null;
 
     const meta: RequestMeta = {
       path: new URL(req.url).pathname,
       method: req.method,
       requestedModel,
       sourceApiKey,
+      keyId,
       header: req.headers,
       body,
       strategy,

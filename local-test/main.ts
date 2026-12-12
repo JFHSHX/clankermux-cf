@@ -372,6 +372,104 @@ async function main(): Promise<void> {
     resetAllCaches(); clearStale();
   }
 
+  section('T41 key 模块 (下游 API Key: 生成/模型限制/RPM/token 配额/缓存不计)');
+  {
+    const H = (extra: Record<string, string> = {}) => ({ 'content-type': 'application/json', ...extra });
+    const payload = (model: string) => JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] });
+    const wire = (keyPlain: string | null, model: string) => call('/wire/openai/v1/chat/completions', { method: 'POST', headers: H(keyPlain ? { 'x-clankermux-key': keyPlain } : {}), body: payload(model) });
+
+    // T39 导入后 DO 里已有账户; 补一个指向 stub 的可用账户 (priority 靠后, 不抢戏)
+    await addAccount({ name: 't41-acc', provider: 'openai', base_url: 'http://127.0.0.1:9100/v1', api_key: 'k1', priority: 50 });
+    resetAllCaches();
+
+    // 4.1 创建三个 key: free (rpm 限额) / lim (模型白名单) / quota (token 配额 40)
+    const rFree = await call('/api/keys', { method: 'POST', headers: H(), body: JSON.stringify({ name: 't41-free', rpm_limit: 2, token_quota: 0 }) });
+    const free = json<any>(rFree).key;
+    const freePlain = json<any>(rFree).plaintext as string;
+    check('T41.1a 创建 key → 201 + 明文一次性返回', rFree.status === 201, rFree.status + ' ' + rFree.text.slice(0, 120));
+    check('T41.1b 明文 key 形如 cmk-<32>', typeof freePlain === 'string' && freePlain.startsWith('cmk-') && freePlain.length === 36, String(freePlain).slice(0, 12) + ' len=' + String(freePlain).length);
+    check('T41.1c 返回体内 key 字段 = 明文 (同值)', free?.key === freePlain, String(free?.key).slice(0, 12));
+
+    const rLim = await call('/api/keys', { method: 'POST', headers: H(), body: JSON.stringify({ name: 't41-lim', allowed_models: 'gpt-4o', rpm_limit: 0, token_quota: 0 }) });
+    const lim = json<any>(rLim).key;
+    const limPlain = json<any>(rLim).plaintext as string;
+    check('T41.1d 模型白名单 key 创建成功', rLim.status === 201 && Array.isArray(lim?.allowed_models) && lim.allowed_models[0] === 'gpt-4o', rLim.text.slice(0, 160));
+
+    const rQuota = await call('/api/keys', { method: 'POST', headers: H(), body: JSON.stringify({ name: 't41-quota', rpm_limit: 0, token_quota: 30 }) });
+    const quota = json<any>(rQuota).key;
+    const quotaPlain = json<any>(rQuota).plaintext as string;
+    check('T41.1e token 配额 key 创建成功 (quota=30, rpm 不限)', rQuota.status === 201 && quota?.token_quota === 30 && quota?.rpm_limit === 0, rQuota.text.slice(0, 160));
+
+    // 4.2 列表脱敏
+    const rList = await call('/api/keys');
+    const keysAll = json<any>(rList).keys as any[];
+    check('T41.2 列表 key 一律脱敏 (不含任何明文)', keysAll.length >= 3 && [freePlain, limPlain, quotaPlain].every((p) => keysAll.every((k) => !String(k.key).includes(p.slice(4)))), keysAll.map((k) => k.key).join(' | '));
+
+    // 4.3 不带 key → 默认放行
+    check('T41.3 无 key → 200 (默认放行)', (await wire(null, 'gpt-4o')).status === 200);
+    // 4.4 无效 key → 401
+    const rBad = await call('/wire/openai/v1/chat/completions', { method: 'POST', headers: H({ 'x-clankermux-key': 'cmk-' + 'z'.repeat(32) }), body: payload('gpt-4o') });
+    check('T41.4 无效 key → 401 invalid api key', rBad.status === 401 && rBad.text.includes('invalid api key'), rBad.status + ' ' + rBad.text);
+
+    // 4.5 模型白名单 (lim)
+    check('T41.5a 白名单内模型 → 200', (await wire(limPlain, 'gpt-4o')).status === 200);
+    const rDeny = await wire(limPlain, 'gpt-4o-mini');
+    check('T41.5b 白名单外模型 → 403 model not allowed', rDeny.status === 403 && rDeny.text.includes('model not allowed'), rDeny.status + ' ' + rDeny.text);
+
+    // 4.6 RPM (free=2/min): 2 次放行, 第 3 次 429; 别的 key 不受影响
+    const s1 = await wire(freePlain, 'gpt-4o');
+    const s2 = await wire(freePlain, 'gpt-4o');
+    check('T41.6a 前 2 次请求放行 (rpm=2)', s1.status === 200 && s2.status === 200, s1.status + ' ' + s2.status);
+    const rRpm = await wire(freePlain, 'gpt-4o');
+    check('T41.6b 第 3 次 → 429 rate_limited + retry_after', rRpm.status === 429 && rRpm.text.includes('rate_limited') && rRpm.text.includes('retry_after'), rRpm.status + ' ' + rRpm.text);
+    check('T41.6c 不同 key (无 rpm 限制) 不受影响', (await wire(limPlain, 'gpt-4o')).status === 200);
+
+    // 4.7 token 配额 (quota key, quota=30; 预付费语义: 请求前已用 >= quota 才拒)
+    //     stub 每次 total=15 且无缓存 token → q1(0)→15, q2(15)→30, q3 时 30>=30 → 429
+    const q1 = await wire(quotaPlain, 'gpt-4o');
+    const q2 = await wire(quotaPlain, 'gpt-4o');
+    check('T41.7a 配额内仍可用 (两次共 30 ≤ 30)', q1.status === 200 && q2.status === 200, q1.status + ' ' + q2.status + ' ' + q2.text.slice(0, 80));
+    const q3 = await wire(quotaPlain, 'gpt-4o');
+    check('T41.7b 配额耗尽 → 429 quota_exceeded', q3.status === 429 && q3.text.includes('quota_exceeded'), q3.status + ' ' + q3.text);
+    check('T41.7c 配额 key 已不能再用 (第 4 次同样 429)', (await wire(quotaPlain, 'gpt-4o')).status === 429);
+
+    // 4.8 记账: 只累计成功请求的非缓存 token (total - cacheRead); 被拒 (401/403/429) 不计
+    const kFree = st().keys.find((k: any) => k.id === free.id);
+    const kLim = st().keys.find((k: any) => k.id === lim.id);
+    const kQuota = st().keys.find((k: any) => k.id === quota.id);
+    check('T41.8a free: tokens_used=30, requests_used=2 (429 被拒不计)', (kFree?.tokens_used ?? -1) === 30 && (kFree?.requests_used ?? -1) === 2, JSON.stringify(kFree));
+    check('T41.8b lim: tokens_used=30, requests_used=2 (403 被拒不计)', (kLim?.tokens_used ?? -1) === 30 && (kLim?.requests_used ?? -1) === 2, JSON.stringify(kLim));
+    check('T41.8c quota: tokens_used=30, requests_used=2 (配额拒绝不计)', (kQuota?.tokens_used ?? -1) === 30 && (kQuota?.requests_used ?? -1) === 2, JSON.stringify(kQuota));
+    const { billableTokens } = await import('../src/lib/api-keys');
+    check('T41.8d billableTokens: total-cacheRead', billableTokens({ total: 100, cacheRead: 80 }) === 20 && billableTokens({ total: 100 }) === 100 && billableTokens({ total: 100, cacheRead: 200 }) === 0, '');
+
+    // 4.9 禁用 → 403; 清零用量 → 归零
+    await call('/api/keys/' + lim.id, { method: 'PUT', headers: H(), body: JSON.stringify({ disabled: true }) });
+    const rDis = await wire(limPlain, 'gpt-4o');
+    check('T41.9a 禁用 key → 403 disabled', rDis.status === 403 && rDis.text.includes('disabled'), rDis.status + ' ' + rDis.text);
+    await call('/api/keys/' + quota.id + '/reset-usage', { method: 'POST', headers: H() });
+    const kQ2 = st().keys.find((k: any) => k.id === quota.id);
+    check('T41.9b 清零用量 → tokens_used/requests_used 归零 (窗口一并清)', (kQ2?.tokens_used ?? -1) === 0 && (kQ2?.requests_used ?? -1) === 0, JSON.stringify(kQ2));
+    check('T41.9c 清零 RPM 窗口后可再放行一次', (await wire(quotaPlain, 'gpt-4o')).status === 200);
+
+    // 4.10 api_key_required=true → 缺 key 401; 有效 key 放行; 禁用 key 仍 403
+    await saveSettings({ api_key_required: 'true' });
+    const rReq1 = await wire(null, 'gpt-4o');
+    check('T41.10a 强制模式缺 key → 401', rReq1.status === 401, rReq1.status + ' ' + rReq1.text);
+    const rReq2 = await wire(limPlain, 'gpt-4o');
+    check('T41.10b 强制模式 + 禁用 key → 403', rReq2.status === 403, rReq2.status + ' ' + rReq2.text);
+    const rReq3 = await wire(quotaPlain, 'gpt-4o'); // free 的 rpm 窗口在 4.6 已用满, 用不限速的 quota key
+    check('T41.10c 强制模式 + 有效 key → 200', rReq3.status === 200, rReq3.status + ' ' + rReq3.text.slice(0, 80));
+    await saveSettings({ api_key_required: 'false' });
+
+    // 收尾
+    await call('/api/keys/' + free.id, { method: 'DELETE', headers: H() });
+    await call('/api/keys/' + lim.id, { method: 'DELETE', headers: H() });
+    await call('/api/keys/' + quota.id, { method: 'DELETE', headers: H() });
+    check('T41.11 删除后 keys 列表为空', (json<any>(await call('/api/keys')).keys as any[]).length === 0);
+    resetAllCaches();
+  }
+
   // ---------------- 汇总 ----------------
   await stopStubs();
   try { if (process.platform !== 'win32') execSync('pkill -f stub-upstream.cjs || true'); } catch {}

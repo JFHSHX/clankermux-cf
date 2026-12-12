@@ -5,10 +5,12 @@ import { getStateStore } from '../lib/state-store';
 import type { StateStore } from '../lib/state-store';
 import { buildBalancer } from '../strategies';
 import { Eligibility } from '../strategies/eligibility';
-import { invalidateSettings, invalidateAccounts, resetAllCaches, clearStale } from '../lib/cache';
+import { invalidateSettings, invalidateAccounts, invalidateKeys, resetAllCaches, clearStale } from '../lib/cache';
 import { modelsUrlFor, modelsAuthFor } from '../proxy/proxy';
-import type { Account } from '../types';
+import type { Account, ApiKey } from '../types';
+import { generateApiKey, maskKey, normalizeAllowedModels } from '../lib/api-keys';
 import { crypto } from './_crypto';
+
 
 type Bindings = { Bindings: Env };
 
@@ -58,6 +60,76 @@ api.use('*', async (c, next) => {
   await next();
 });
 
+
+// ---------- key 模块: 下游 API Key CRUD (注册在 x-admin-token 中间件之后 = 需要面板密码) ----------
+function maskKeys(list: ApiKey[]): any[] {
+  return list.map((k) => ({ ...k, key: maskKey(k.key) }));
+}
+
+api.get('/keys', async (c) => {
+  const store = getStateStore(c.env);
+  return c.json({ keys: maskKeys(await store.listKeys()) });
+});
+
+api.post('/keys', async (c) => {
+  const body = await c.req.json().catch(() => null) as any;
+  const name = String(body?.name ?? '').trim() || 'key';
+  const allowed = normalizeAllowedModels(body?.allowed_models ?? body?.allowedModels);
+  const k: ApiKey = {
+    id: (crypto as any).randomUUID(),
+    key: generateApiKey(),
+    name,
+    created_at: Date.now(),
+    disabled: 0,
+    allowed_models: allowed,
+    rpm_limit: Math.max(0, Number(body?.rpm_limit ?? body?.rpmLimit ?? 0) || 0),
+    token_quota: Math.max(0, Number(body?.token_quota ?? body?.tokenQuota ?? 0) || 0),
+    tokens_used: 0,
+    requests_used: 0,
+    last_used: null,
+    notes: body?.notes ? String(body.notes) : null,
+  };
+  const store = getStateStore(c.env);
+  await store.createKey(k);
+  invalidateKeys();
+  // 明文 key 只在创建这一刻返回一次, 之后列表/日志只见到脱敏值
+  return c.json({ key: k, plaintext: k.key }, 201);
+});
+
+api.put('/keys/:id', async (c) => {
+  const body = await c.req.json().catch(() => null) as any;
+  const patch: Partial<ApiKey> = {};
+  if (body?.name !== undefined) patch.name = String(body.name).trim() || 'key';
+  if (body?.allowed_models !== undefined || body?.allowedModels !== undefined) {
+    patch.allowed_models = normalizeAllowedModels(body.allowed_models ?? body.allowedModels);
+  }
+  const rpm = body?.rpm_limit ?? body?.rpmLimit;
+  if (rpm !== undefined) patch.rpm_limit = Math.max(0, Number(rpm) || 0);
+  const quota = body?.token_quota ?? body?.tokenQuota;
+  if (quota !== undefined) patch.token_quota = Math.max(0, Number(quota) || 0);
+  if (body?.disabled !== undefined) patch.disabled = body.disabled ? 1 : 0;
+  if (body?.notes !== undefined) patch.notes = body.notes ? String(body.notes) : null;
+  if (Object.keys(patch).length === 0) return c.json({ error: 'empty patch' }, 400);
+  const store = getStateStore(c.env);
+  await store.updateKey(c.req.param('id'), patch);
+  invalidateKeys();
+  return c.json({ ok: true });
+});
+
+api.delete('/keys/:id', async (c) => {
+  const store = getStateStore(c.env);
+  await store.deleteKey(c.req.param('id'));
+  invalidateKeys();
+  return c.json({ ok: true });
+});
+
+api.post('/keys/:id/reset-usage', async (c) => {
+  const store = getStateStore(c.env);
+  await store.resetKeyUsage(c.req.param('id'));
+  invalidateKeys();
+  return c.json({ ok: true });
+});
+
 // ---------- 设置 / 轮换策略 ----------
 const STRATEGY_DEFAULTS: Record<string, unknown> = {
   strategy: 'fefo',
@@ -73,6 +145,8 @@ const STRATEGY_DEFAULTS: Record<string, unknown> = {
   // 'off' = 永不熔断模式: 不写 paused/rate_limited_until, 账户永不因上游失败被隔离,
   // 仅保留请求内 failover 换 key + 记账。手动暂停 (面板) 不受此开关影响。
   circuit_breaker_mode: 'on',
+  /** key 模块: 强制下游请求必须带有效 x-clankermux-key (默认 false = 带不带都放行) */
+  api_key_required: 'false',
   burst_retry_enabled: 'true',
   openai_upstream: 'https://api.openai.com/v1',
   anthropic_upstream: 'https://api.anthropic.com',

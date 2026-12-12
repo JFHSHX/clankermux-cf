@@ -5,9 +5,9 @@
 //   - 写: 一次合并命令 (record/penalize/recover), 不再一请求三次写
 //   - 计数/环形日志在 DO 内完成, D1 行读/行写配额问题彻底消失
 import type { Env } from '../env.d';
-import type { Account, UsageWindow } from '../types';
+import type { Account, ApiKey, UsageWindow } from '../types';
 import type { RequestRow } from '../state-store-do';
-import { getSettingsCached, getAccountsCached, getUsageCached } from './cache';
+import { getSettingsCached, getAccountsCached, getUsageCached, getKeysCached } from './cache';
 
 export interface DurableObjectStubLike { fetch(input: any, init?: any): Promise<Response> }
 
@@ -70,7 +70,7 @@ export class StateStore {
   // ---------- 读 ----------
   async stateGet(): Promise<{
     settings: Record<string, string>; accounts: Account[]; usage: Record<string, UsageWindow>;
-    requests: RequestRow[]; counters: any; version: number; seq: number;
+    requests: RequestRow[]; counters: any; keys: ApiKey[]; version: number; seq: number;
   }> {
     return this.cmd({ cmd: 'state_get' });
   }
@@ -152,13 +152,40 @@ export class StateStore {
   }
 
   // ---------- 日志 / 统计 ----------
-  async recordRequest(entry: RecordEntry): Promise<void> {
-    await this.cmd({ cmd: 'record', accountId: entry.account_id, at: entry.timestamp, entry, tokens5h: 0, tokensTotal: 0 });
+  async recordRequest(entry: RecordEntry, key?: { keyId: string; keyTokens: number }): Promise<void> {
+    await this.cmd({ cmd: 'record', accountId: entry.account_id, at: entry.timestamp, entry, tokens5h: 0, tokensTotal: 0, keyId: key?.keyId ?? null, keyTokens: key?.keyTokens ?? 0 });
   }
 
   /** 合并记账 (P0a): usage + 计数 + 日志一次 DO 调用, 客户端不等待 */
-  async recordUsageAndLog(o: { accountId: string; at: number; tokens5h: number; tokensTotal: number; entry: RecordEntry }): Promise<void> {
-    await this.cmd({ cmd: 'record', accountId: o.accountId, at: o.at, entry: o.entry, tokens5h: o.tokens5h, tokensTotal: o.tokensTotal });
+  async recordUsageAndLog(o: { accountId: string; at: number; tokens5h: number; tokensTotal: number; entry: RecordEntry; keyId?: string | null; keyTokens?: number }): Promise<void> {
+    await this.cmd({ cmd: 'record', accountId: o.accountId, at: o.at, entry: o.entry, tokens5h: o.tokens5h, tokensTotal: o.tokensTotal, keyId: o.keyId ?? null, keyTokens: o.keyTokens ?? 0 });
+  }
+
+  // ---------- key 模块 (下游 API Key) ----------
+  /** 全量 key (TTL 3s 缓存, 管理写入后 invalidateKeys; 含明文 key, 仅内部查表用) */
+  async listKeys(): Promise<ApiKey[]> {
+    return getKeysCached(async () => (await this.stateGet()).keys ?? []);
+  }
+
+  async createKey(k: ApiKey): Promise<void> {
+    await this.cmd({ cmd: 'mutate', ops: [{ op: 'upsert_key', key: k }] });
+  }
+
+  async updateKey(id: string, patch: Partial<ApiKey>): Promise<void> {
+    await this.cmd({ cmd: 'mutate', ops: [{ op: 'patch_key', id, patch }] });
+  }
+
+  async deleteKey(id: string): Promise<void> {
+    await this.cmd({ cmd: 'mutate', ops: [{ op: 'delete_key', id }] });
+  }
+
+  async resetKeyUsage(id: string): Promise<void> {
+    await this.cmd({ cmd: 'mutate', ops: [{ op: 'reset_key_usage', id }] });
+  }
+
+  /** RPM/配额准入 (DO 内原子): ok=false 时 reason = rate_limited | quota_exceeded | key_not_found */
+  async admitKey(id: string): Promise<{ ok: boolean; reason?: string; retryAfterMs?: number }> {
+    return this.cmd({ cmd: 'key_admit', id, now: Date.now() });
   }
 
   async poolStats(fromTs?: number, total?: number): Promise<Record<string, unknown>> {

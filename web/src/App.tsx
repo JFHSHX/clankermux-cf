@@ -11,7 +11,7 @@ function useToasts() {
   return { toasts, toast };
 }
 
-type Tab = 'overview' | 'accounts' | 'strategy' | 'usage' | 'models';
+type Tab = 'overview' | 'accounts' | 'keys' | 'strategy' | 'usage' | 'models';
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('overview');
@@ -26,6 +26,7 @@ export default function App() {
         <nav>
           <button className={tab === 'overview' ? 'active' : ''} onClick={() => go('overview')}>总览</button>
           <button className={tab === 'accounts' ? 'active' : ''} onClick={() => go('accounts')}>Key 池</button>
+          <button className={tab === 'keys' ? 'active' : ''} onClick={() => go('keys')}>API Key</button>
           <button className={tab === 'strategy' ? 'active' : ''} onClick={() => go('strategy')}>轮换策略</button>
           <button className={tab === 'usage' ? 'active' : ''} onClick={() => go('usage')}>用量 & 日志</button>
           <button className={tab === 'models' ? 'active' : ''} onClick={() => go('models')}>可用模型</button>
@@ -34,6 +35,7 @@ export default function App() {
       <main>
         {tab === 'overview' && <Overview go={go} toast={toast} />}
         {tab === 'accounts' && <Accounts toast={toast} />}
+        {tab === 'keys' && <ApiKeys toast={toast} />}
         {tab === 'strategy' && <Strategy toast={toast} />}
         {tab === 'usage' && <Usage />}
         {tab === 'models' && <Models toast={toast} />}
@@ -218,6 +220,116 @@ function Accounts({ toast }: { toast: (m: string) => void }) {
   );
 }
 
+// ---------- API Key (下游访问密钥) ----------
+function fmtQuota(used: number, quota: number): string {
+  if (!quota) return `${used.toLocaleString()} / 不限`;
+  return `${used.toLocaleString()} / ${quota.toLocaleString()} (${Math.round((used / quota) * 100)}%)`;
+}
+
+function ApiKeys({ toast }: { toast: (m: string) => void }) {
+  const [keys, setKeys] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [plain, setPlain] = useState<string | null>(null); // 创建后仅此一次展示的明文
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try { setKeys((await api.keys()).keys ?? []); } finally { setLoading(false); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const [showForm, setShowForm] = useState(false);
+  const [blank, setBlank] = useState<any>(null);
+
+  const openNew = () => {
+    setBlank({ name: '', allowed_models: '', rpm_limit: 0, token_quota: 0, notes: '' });
+    setShowForm(true);
+  };
+
+  const submit = async () => {
+    if (!blank?.name) return toast('名称必填');
+    try {
+      const res = await api.createKey(blank);
+      setPlain(res.plaintext);
+      setShowForm(false);
+      toast('已创建 (明文只显示这一次)');
+      load();
+    } catch (e: any) { toast(e.message); }
+  };
+
+  return (
+    <div className="grid">
+      {plain && (
+        <div className="card" style={{ borderColor: 'var(--ok)' }}>
+          <h2>复制并保存 — 明文只显示这一次</h2>
+          <div className="row" style={{ gap: '.5rem' }}>
+            <code style={{ flex: 1, wordBreak: 'break-all' }}>{plain}</code>
+            <button className="btn primary" onClick={() => { navigator.clipboard.writeText(plain); toast('已复制'); }}>复制</button>
+            <button className="btn" onClick={() => setPlain(null)}>我已保存</button>
+          </div>
+          <div className="hint">用法: 请求头 <code>x-clankermux-key</code>: 你的 key (也接受 <code>Authorization: Bearer</code> 开头). 示例: <code>x-clankermux-key: cmk-xxxx</code></div>
+        </div>
+      )}
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <h2 style={{ margin: 0 }}>API Key (下游密钥)</h2>
+          <button className="btn primary" onClick={openNew}>+ 生成 Key</button>
+        </div>
+        <div className="hint">给客户端用的随机 key, 可限制可用模型、每分钟请求数、token 用量 (缓存 token 不计). 不带 key 的请求默认放行.</div>
+        {loading ? <div className="muted">加载中…</div> : keys.length === 0
+          ? <div className="muted" style={{ padding: '1rem 0' }}>还没有 key. 点击"生成 Key".</div>
+          : <table>
+              <thead><tr><th>名称</th><th>Key</th><th>模型限制</th><th>RPM</th><th>Token 用量</th><th>请求数</th><th>状态</th><th>操作</th></tr></thead>
+              <tbody>
+                {keys.map((k: any) => (
+                  <tr key={k.id}>
+                    <td>{k.name}<div className="muted" style={{ fontSize: '.75rem' }}>{k.notes || ''}</div></td>
+                    <td><code>{k.key}</code></td>
+                    <td>{k.allowed_models?.length ? k.allowed_models.join(', ') : '不限'}</td>
+                    <td>{k.rpm_limit ? `${k.rpm_limit}/min` : '不限'}</td>
+                    <td>{fmtQuota(k.tokens_used ?? 0, k.token_quota ?? 0)}</td>
+                    <td>{k.requests_used ?? 0}</td>
+                    <td>{k.disabled ? <span className="badge neutral">禁用</span> : <span className="badge ok">启用</span>}</td>
+                    <td>
+                      <div className="row">
+                        <button className="btn" style={{ padding: '.25rem .5rem' }} onClick={async () => { await api.updateKey(k.id, { disabled: k.disabled ? 0 : 1 }); toast('已切换'); load(); }}>
+                          {k.disabled ? '启用' : '禁用'}
+                        </button>
+                        <button className="btn" style={{ padding: '.25rem .5rem' }} onClick={async () => { await api.resetKeyUsage(k.id); toast('用量已清零'); load(); }}>清零</button>
+                        <button className="btn danger" style={{ padding: '.25rem .5rem' }} onClick={async () => { if (confirm(`删除 ${k.name}?`)) { await api.deleteKey(k.id); toast('已删除'); load(); } }}>删除</button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>}
+      </div>
+
+      {showForm && blank && (
+        <div className="card" style={{ borderColor: 'var(--accent)' }}>
+          <h2>生成 Key</h2>
+          <div className="row">
+            <input placeholder="名称 (必填, 如 朋友-小明)" value={blank.name} onChange={(e: any) => setBlank({ ...blank, name: e.target.value })} style={{ flex: 1 }} />
+          </div>
+          <div style={{ marginTop: '.5rem' }}>
+            <input placeholder="允许的模型 (留空=不限; 逗号分隔多个)" value={blank.allowed_models} onChange={(e: any) => setBlank({ ...blank, allowed_models: e.target.value })} style={{ width: '100%' }} />
+          </div>
+          <div className="row" style={{ marginTop: '.5rem' }}>
+            <label>每分钟请求数 <input type="number" min={0} value={blank.rpm_limit} onChange={(e: any) => setBlank({ ...blank, rpm_limit: Number(e.target.value) || 0 })} style={{ width: '80px' }} /></label>
+            <label>Token 配额 (0=不限) <input type="number" min={0} value={blank.token_quota} onChange={(e: any) => setBlank({ ...blank, token_quota: Number(e.target.value) || 0 })} style={{ width: '110px' }} /></label>
+          </div>
+          <div style={{ marginTop: '.5rem' }}>
+            <input placeholder="备注 (可选)" value={blank.notes} onChange={(e: any) => setBlank({ ...blank, notes: e.target.value })} style={{ width: '100%' }} />
+          </div>
+          <div className="row" style={{ marginTop: '.75rem' }}>
+            <button className="btn primary" onClick={submit}>生成</button>
+            <button className="btn" onClick={() => setShowForm(false)}>取消</button>
+          </div>
+          <div className="hint">RPM 是滑动窗口 (最近 60 秒); token 用量只计非缓存 token (total - cacheRead), 失败请求不消耗.</div>
+        </div>
+      )}
+    </div>
+  );
+}
 function AccountForm({ form, setForm, onClose, onSubmit }: any) {
   const F = (k: string) => ({ value: form[k] ?? '', onChange: (e: any) => setForm({ ...form, [k]: e.target.value }) });
   return (

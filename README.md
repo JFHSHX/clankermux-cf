@@ -9,7 +9,8 @@
 - **高可用**：首字节超时、故障转移、429/529 熔断、单飞恢复探测、指数退避；也可一键切到「永不熔断模式」（只换 key，不隔离账户）。
 - **并发控制**：按账户设置 `max_concurrent`，由分片 Durable Object 管理在途槽位。
 - **低开销记账**：响应后通过 `waitUntil` 异步写日志；用量、计数、请求日志合并成 Durable Object 的一次 `record` 命令。
-- **管理面板**：账户、策略、模型、用量、请求日志和熔断状态集中管理。
+- **下游 API Key 模块**：随机生成 `cmk-` 前缀的下游 key，可限制可用模型、每分钟请求数（RPM）和 token 用量（缓存读取不计费）。
+- **管理面板**：账户、策略、模型、用量、请求日志、熔断状态和下游 API Key 集中管理。
 - **日志维护**：可按设置关闭请求日志；支持导出、清理及每天 02:00 UTC 自动裁剪。
 
 ## 架构
@@ -67,7 +68,7 @@ npm run build:web       # 构建管理面板
 npx wrangler deploy --dry-run --outdir tmp-dry
 ```
 
-本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、永不熔断模式、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级等场景。当前为 **71 passed / 0 failed**。
+本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、永不熔断模式、下游 API Key（生成/模型白名单/RPM/token 配额/缓存不计费）、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级等场景。当前为 **98 passed / 0 failed**。
 
 ## 部署
 
@@ -165,6 +166,36 @@ x-admin-token: <DASHBOARD_PASSWORD>
 
 切换即时生效（沿用设置 3s TTL 缓存 + 写后失效）。手动暂停（面板「暂停」按钮）不受此开关影响，仍会尊重。注意：关闭熔断后，单个持续 429 的 key 会在每次请求中被优先尝试一次再换 key，上游往返略增。
 
+### 下游 API Key（Key 模块）
+
+给「用了你的网关的人」发的 key。与代理转发的池内上游 key 完全分开：池内 key 给上游用，这里管下游调用方。
+
+- **随机生成**：面板「API Key」页创建，明文只在创建响应里出现一次（形如 `cmk-` + 32 位 base62），之后一律脱敏显示。
+- **模型限制**：`allowed_models` 留空 = 不限制；填了则只放行列表内模型（白名单外返回 403 `model not allowed`）。
+- **RPM 限制**：`rpm_limit` = 0 表示不限；>0 时按 60 秒滑动窗口限流，超了返回 429 `rate_limited` + `retry_after`（秒）。窗口时间戳存在 DO 里，重启不丢。
+- **Token 用量**：`token_quota` = 0 表示不限；>0 时累计「非缓存」token（`total_tokens` 减去缓存读取部分，缓存写入照算），请求前已用量达到配额即返回 429 `quota_exceeded`。被拒（401/403/429）和失败的请求不计用量。
+
+调用时带上 key（两种都认）：
+
+```bash
+curl https://<你的域>/wire/openai/v1/chat/completions \
+  -H "x-clankermux-key: cmk-xxxxxxxx" \
+  # 或 -H "authorization: Bearer cmk-xxxxxxxx"
+  -H 'content-type: application/json' \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}'
+```
+
+新增设置 `api_key_required`（默认 `false`）：`false` 时没带 key 一律放行（兼容旧客户端）；`true` 时缺 key 直接 401。管理接口（`/api/keys` 等）仍走 `x-admin-token`，与下游 key 无关。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/keys` | 列表（脱敏） |
+| `POST` | `/api/keys` | 创建，返回 `{key, plaintext}` |
+| `PUT` | `/api/keys/:id` | 改 `name` / `allowed_models` / `rpm_limit` / `token_quota` / `disabled` / `notes` |
+| `DELETE` | `/api/keys/:id` | 删除 |
+| `POST` | `/api/keys/:id/reset-usage` | 清零用量与 RPM 窗口 |
+
+
 ```bash
 curl -X PUT https://<host>/api/settings -H "x-admin-token: $PASS" -H 'content-type: application/json' \
   -d '{"circuit_breaker_mode":"off"}'
@@ -252,6 +283,9 @@ curl https://clankermux.example.com/api/accounts \
 | `GET /api/requests/export` | 导出请求日志 |
 | `POST /api/strategy/simulate` | 模拟策略选择 |
 | `GET /api/circuits` | 查看所有分片的熔断状态 |
+| `GET` / `POST` `/api/keys` | 下游 API Key 列表 / 创建 |
+| `PUT` / `DELETE` `/api/keys/:id` | 改 / 删下游 key |
+| `POST` `/api/keys/:id/reset-usage` | 清空该 key 用量与限流窗口 |
 | `POST /api/reset-all` | 清空用量与熔断状态 |
 | `POST /api/logs/prune` | 手动裁剪旧日志 |
 | `ALL /wire/openai/*` | OpenAI 兼容代理 |

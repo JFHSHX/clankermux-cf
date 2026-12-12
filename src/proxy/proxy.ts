@@ -6,6 +6,7 @@ import { Eligibility } from '../strategies/eligibility';
 import type { LoadBalancer } from '../types';
 import { invalidateAccounts } from '../lib/cache';
 import { loadAccounts } from '../lib/degraded';
+import { billableTokens } from '../lib/api-keys';
 
 export interface ProxyOptions {
   /** 响应返回后仍可执行的上下文 — 落库等非关键工作放这里, 客户端不再等待 */
@@ -390,7 +391,7 @@ export async function proxyRequest(
         account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
         actual_model: meta.requestedModel, status_code: resp.status, success: 0,
         error_message: lastErr, response_time_ms: Date.now() - started,
-        failover_attempts: failover, api_key_id: meta.sourceApiKey ?? null,
+        failover_attempts: failover, api_key_id: meta.keyId ?? null,
         strategy: meta.strategy, decision: 'failed', affinity_key: meta.affinityKey ?? null,
         prompt_tokens: 0, completion_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_tokens: 0,
       }); } catch (err) { console.error('[proxy] 失败请求日志写库失败:', String((err as any)?.message || err)); }
@@ -549,6 +550,7 @@ async function recordAccounting(
     // 跑在 waitUntil 里, 客户端不等这 1 次 DO 往返 (DO alarm 5s 内批量落盘)
     await store.recordUsageAndLog({
       accountId: acc.id, at: now, tokens5h: total, tokensTotal: total,
+      keyId: meta.keyId ?? null, keyTokens: billableTokens({ total, cacheRead: tokens.cacheRead }),
       entry: {
         id: crypto.randomUUID(), timestamp: started, method: meta.method, path: meta.path,
         account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
@@ -558,7 +560,7 @@ async function recordAccounting(
         failover_attempts: decision.failover ?? 0,
         prompt_tokens: tokens.input, completion_tokens: tokens.output,
         cache_read_tokens: tokens.cacheRead, cache_creation_tokens: tokens.cacheCreation,
-        total_tokens: total, api_key_id: meta.sourceApiKey ?? null,
+        total_tokens: total, api_key_id: meta.keyId ?? null,
         strategy: meta.strategy, decision: decision.decision, affinity_key: meta.affinityKey ?? null,
       },
     });
@@ -610,7 +612,7 @@ async function finalize(
       requested_model: meta.requestedModel, actual_model: o.actualModel ?? meta.requestedModel,
       status_code: o.status, success: o.success ? 1 : 0, error_message: o.error,
       response_time_ms: o.ms, failover_attempts: o.failover,
-      api_key_id: meta.sourceApiKey ?? null, strategy: o.strategy, decision: o.decision,
+      api_key_id: meta.keyId ?? null, strategy: o.strategy, decision: o.decision,
       affinity_key: meta.affinityKey ?? null,
       prompt_tokens: 0, completion_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_tokens: 0,
     });
