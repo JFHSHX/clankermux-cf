@@ -114,10 +114,12 @@ if (json.length > 5120) console.warn("[migrate] WARN: over 5KB Worker secret lim
 if (APPLY) {
   fs.writeFileSync(OUT, json);
   console.log("[migrate] wrote " + OUT);
-  console.log("[migrate] next steps:");
-  console.log("  wrangler secret put STATE_BOOTSTRAP --from-file=" + path.relative(process.cwd(), OUT));
+  console.log("[migrate] next steps (已上线 worker 用一次性导入端点):");
+  console.log("  TOKEN=$(openssl rand -hex 24)");
+  console.log("  printf %s "$TOKEN" | CLOUDFLARE_API_TOKEN=... npx wrangler secret put STATE_IMPORT_TOKEN");
   console.log("  npm run deploy");
-  console.log("  wrangler secret delete STATE_BOOTSTRAP   # delete right after import");
+  console.log("  curl -X POST https://<domain>/api/admin/import -H 'content-type: application/json' -H "x-import-token: $TOKEN" --data @" + path.relative(process.cwd(), OUT));
+  console.log("  CLOUDFLARE_API_TOKEN=... npx wrangler secret delete STATE_IMPORT_TOKEN   # delete right after import");
 } else {
   console.log("[migrate] dry-run; pass --apply to write the file");
 }
