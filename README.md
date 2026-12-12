@@ -4,7 +4,6 @@
 
 部署在 Cloudflare Workers 上的多账户 LLM API 网关：统一管理上游 Key 池，提供 OpenAI / Anthropic 兼容代理、故障转移、熔断恢复、并发准入、用量统计和 Web 管理面板。
 
-当前部署：**[https://jfhshx.us.kg/](https://jfhshx.us.kg/)**
 
 ## 特性
 
