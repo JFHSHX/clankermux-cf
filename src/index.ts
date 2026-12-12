@@ -96,7 +96,10 @@ function handleWire(provider: 'openai' | 'anthropic') {
     // 必须用 getBalancer (实例缓存): 轮询游标 / FEFO lastPickedAt / 会话粘性
     // 都是实例态, 每请求新建实例会重置状态 -> 轮换永不生效, 永远选第一个 key。
     const balancer = getBalancer(strategy, sessionHours);
-    const eligibility = new Eligibility(store, { budget5h, budgetWeekly });
+    // 熔断总开关 (永不熔断模式): 默认开; 设置页 / CIRCUIT_BREAKER_MODE 可关。
+    // 关掉后代理不写 paused/rate_limited_until, 账户永不因上游失败被隔离。
+    const circuitBreaker = (settings.circuit_breaker_mode ?? env.CIRCUIT_BREAKER_MODE ?? 'on') !== 'off';
+    const eligibility = new Eligibility(store, { budget5h, budgetWeekly, circuitBreaker });
 
     // 组装请求元数据 — body 只解析一次, 复用给估算与 requestedModel (P2)
     const body = req.method === 'GET' || req.method === 'HEAD' ? '' : await req.text();
@@ -125,6 +128,7 @@ function handleWire(provider: 'openai' | 'anthropic') {
       execCtx: c.executionCtx ?? null,
       parsedBody: parsed,
       firstByteTimeoutMs: firstByteTimeoutMs(env, settings.timeout_first_byte_seconds),
+      circuitBreaker,
     });
     return result.response;
   };

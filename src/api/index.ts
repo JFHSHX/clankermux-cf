@@ -69,6 +69,10 @@ const STRATEGY_DEFAULTS: Record<string, unknown> = {
   probe_backoff_seconds: 60,
   max_failover: 4,
   timeout_first_byte_seconds: 60,
+  // 熔断总开关: 'on' = 默认行为 (429/529/首字节超时 -> 熔断 + 单飞探测);
+  // 'off' = 永不熔断模式: 不写 paused/rate_limited_until, 账户永不因上游失败被隔离,
+  // 仅保留请求内 failover 换 key + 记账。手动暂停 (面板) 不受此开关影响。
+  circuit_breaker_mode: 'on',
   burst_retry_enabled: 'true',
   openai_upstream: 'https://api.openai.com/v1',
   anthropic_upstream: 'https://api.anthropic.com',

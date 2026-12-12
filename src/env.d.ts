@@ -11,7 +11,9 @@ export type Env = {
   UPSTREAM_OPENAI?: string;
   UPSTREAM_ANTHROPIC?: string;
   // ---- 默认轮换策略 ----
-  STRATEGY?: string;          // fefo | roundrobin | weighted | session
+  STRATEGY?: string;
+  /** 熔断总开关: 'on' (默认) | 'off' = 永不熔断模式。运行时可由设置 circuit_breaker_mode 覆盖 */
+  CIRCUIT_BREAKER_MODE?: string;          // fefo | roundrobin | weighted | session
   LB_SESSION_DURATION_HOURS?: string;
   // ---- 首字节超时 (秒): 上游超过该时间未返回响应头则换 key 重试, 默认 60 ----
   TIMEOUT_FIRST_BYTE_SECONDS?: string;

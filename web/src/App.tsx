@@ -332,7 +332,15 @@ function Strategy({ toast }: { toast: (m: string) => void }) {
           <label>最大故障转移次数 <input type="number" {...set('max_failover')} style={{ width: '80px' }} /></label>
           <label>超时阈值 (秒) <input type="number" {...set('timeout_first_byte_seconds')} style={{ width: '80px' }} /></label>
         </div>
-        <div className="hint">429/529 会触发账户熔断, 该账户在 cooldown 内不再被选中; 到期后由单飞探测验证是否恢复. 探测失败按退避延后. 超时阈值: 上游超过该时间未返回响应头则熔断该 key 并立即换下一个 (仅计首字节, 流式开始后不限).</div>
+        <div className="row" style={{ marginTop: '.5rem' }}>
+          <label>熔断模式
+            <select value={settings.circuit_breaker_mode || 'on'} onChange={(e) => setSettings((s) => ({ ...s, circuit_breaker_mode: e.target.value }))} style={{ width: 'auto' }}>
+              <option value="on">开启熔断 — 429/529/首字节超时自动隔离该 key</option>
+              <option value="off">永不熔断 — 只换 key, 不隔离任何账户</option>
+            </select>
+          </label>
+        </div>
+        <div className="hint">429/529 会触发账户熔断, 该账户在 cooldown 内不再被选中; 到期后由单飞探测验证是否恢复. 探测失败按退避延后. 超时阈值: 上游超过该时间未返回响应头则熔断该 key 并立即换下一个 (仅计首字节, 流式开始后不限). 永不熔断模式: 代理仍会在同一请求内 failover 换 key 并正常记账, 但不再写 paused / rate_limited_until, 账户不会因上游拥塞被隔离 (适合 key 多、想全靠轮换硬扛的场景); 手动暂停不受影响。</div>
       </div>
 
       <div className="card">

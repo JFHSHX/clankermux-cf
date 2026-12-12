@@ -15,9 +15,13 @@ export class Eligibility implements AccountEligibility {
   private budget5h: number;
   private budgetWeekly: number;
 
-  constructor(private db: StateStore, opts?: { budget5h?: number; budgetWeekly?: number }) {
+  /** false = 永不熔断模式: 忽略账户熔断字段 (rate_limited_until), 账户永不被隔离 */
+  private circuitBreaker: boolean;
+
+  constructor(private db: StateStore, opts?: { budget5h?: number; budgetWeekly?: number; circuitBreaker?: boolean }) {
     this.budget5h = opts?.budget5h ?? DEFAULT_5H_TOKEN_BUDGET;
     this.budgetWeekly = opts?.budgetWeekly ?? DEFAULT_WEEKLY_TOKEN_BUDGET;
+    this.circuitBreaker = opts?.circuitBreaker ?? true;
   }
 
   // 单次批量读 (P0b): 一次 IN 查询拿全部账户用量, 替代 N 次 getUsage。
@@ -45,7 +49,9 @@ export class Eligibility implements AccountEligibility {
     if (acc.disabled) return false;
     if (acc.paused) return false;
     if (!acc.api_key && !acc.enc_key) return false; // 无凭据不可用
-    if (acc.rate_limited_until && acc.rate_limited_until > now) return false; // 熔断中
+    // 永不熔断模式: 熔断字段不参与筛选 (代理侧也不会再写它),
+    // 这样从「熔断中」切到「永不熔断」时, 已处于 cooldown 的账户立即恢复参选。
+    if (this.circuitBreaker && acc.rate_limited_until && acc.rate_limited_until > now) return false; // 熔断中
     return true;
   }
 

@@ -6,7 +6,7 @@
 
 - **多协议代理**：`/wire/openai/*`、`/wire/anthropic/*`，支持普通 JSON 与 SSE 流式响应。
 - **负载均衡**：FEFO、least-busy、round-robin、session、priority；支持会话粘性和策略模拟。
-- **高可用**：首字节超时、故障转移、429/529 熔断、单飞恢复探测、指数退避。
+- **高可用**：首字节超时、故障转移、429/529 熔断、单飞恢复探测、指数退避；也可一键切到「永不熔断模式」（只换 key，不隔离账户）。
 - **并发控制**：按账户设置 `max_concurrent`，由分片 Durable Object 管理在途槽位。
 - **低开销记账**：响应后通过 `waitUntil` 异步写日志；用量、计数、请求日志合并成 Durable Object 的一次 `record` 命令。
 - **管理面板**：账户、策略、模型、用量、请求日志和熔断状态集中管理。
@@ -67,7 +67,7 @@ npm run build:web       # 构建管理面板
 npx wrangler deploy --dry-run --outdir tmp-dry
 ```
 
-本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级等场景。当前为 **53 passed / 0 failed**。
+本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、永不熔断模式、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级等场景。当前为 **71 passed / 0 failed**。
 
 ## 部署
 
@@ -155,6 +155,20 @@ x-admin-token: <DASHBOARD_PASSWORD>
 ```
 
 `request_logging_enabled=false` 时停止记录新请求日志，但 token 用量窗口仍会继续累计。
+
+### 永不熔断模式
+
+`circuit_breaker_mode`（设置项，默认 `on`；也可用环境变量 `CIRCUIT_BREAKER_MODE`）控制熔断总开关：
+
+- `on`：默认行为。429/529 与首字节超时会 `penalize` 该账户（写 `rate_limited_until` + DO 熔断记录），cooldown 内不再选中，到期后单飞探测恢复。
+- `off`：**永不熔断**。代理不写 `paused` / `rate_limited_until` / DO 熔断记录，账户不会因上游拥塞被隔离；遇到 429/529/超时仍在同一请求内 failover 换下一个 key，记账与统计不变。适合 key 多、想全靠轮换硬扛上游限流的场景。
+
+切换即时生效（沿用设置 3s TTL 缓存 + 写后失效）。手动暂停（面板「暂停」按钮）不受此开关影响，仍会尊重。注意：关闭熔断后，单个持续 429 的 key 会在每次请求中被优先尝试一次再换 key，上游往返略增。
+
+```bash
+curl -X PUT https://<host>/api/settings -H "x-admin-token: $PASS" -H 'content-type: application/json' \
+  -d '{"circuit_breaker_mode":"off"}'
+```
 
 ## D1 → Durable Object 迁移（2026-12）
 

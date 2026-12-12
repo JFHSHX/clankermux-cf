@@ -63,6 +63,10 @@ async function patchAccount(id: string, patch: Record<string, any>): Promise<voi
   const r = await call('/api/accounts/' + id, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) });
   if (r.status !== 200) throw new Error('patch account failed: ' + r.text);
 }
+async function saveSettings(patch: Record<string, any>): Promise<void> {
+  const r = await call('/api/settings', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) });
+  if (r.status !== 200) throw new Error('save settings failed: ' + r.text);
+}
 const usageSum = (ids: string[]) => ids.reduce((s, id) => s + (st().usage[id]?.update5hTokens ?? 0), 0);
 const usageTotalSum = (ids: string[]) => ids.reduce((s, id) => s + (st().usage[id]?.updateWeeklyTokens ?? 0), 0);
 
@@ -286,6 +290,47 @@ async function main(): Promise<void> {
   const r38b = await call('/health');
   check('T38.2 /health 不受影响', r38b.status === 200, r38b.text);
   setStateReadFailure(false);
+
+  // ---------------- T40 永不熔断模式 ----------------
+  section('T40 永不熔断模式 (circuit_breaker_mode=off)');
+  {
+    // T31/T33 演练过 DO 读失败, degraded 的 30s fail-fast 窗口会让 loadSettings 返回 {}
+    // (等于永远用默认 'on') — 先清掉, 才能验证设置真被代理热路径读到。
+    resetDegraded(); resetAllCaches();
+    // macro-y 指向 always429 stub; 打开永不熔断后它应被反复首选, 每次 failover 到健康 key
+    // priority 越小越优先 (FEFO): -10 让它稳居首选, 才会被 429 打中
+    await patchAccount(idMacro, { disabled: false, priority: -10 });
+    const r40resume = await call('/api/accounts/' + idMacro + '/resume', { method: 'POST' });
+    if (r40resume.status !== 200) throw new Error('resume macro failed: ' + r40resume.text);
+    await saveSettings({ circuit_breaker_mode: 'off' });
+    const sOff = json<any>(await call('/api/settings'));
+    check('T40.1 设置读回 off', sOff.circuit_breaker_mode === 'off', JSON.stringify(sOff.circuit_breaker_mode));
+    const rA = await call('/wire/openai/v1/chat/completions', openaiBody('gpt-4o'));
+    check('T40.2 仍 200 (请求内 failover 到健康 key)', rA.status === 200 && rA.text.includes('hi from stub'), rA.status + ' ' + rA.text.slice(0, 80));
+    const logs40a = st().requests.slice(-1)[0];
+    check('T40.3 首请求 decision=failover + failover_attempts=1', logs40a.decision === 'failover' && logs40a.failover_attempts === 1, JSON.stringify(logs40a.decision) + '/' + String(logs40a.failover_attempts));
+    const macA = st().accounts.find((a: any) => a.id === idMacro);
+    check('T40.4 macro 无熔断字段 (rate_limited_until 空)', !macA.rate_limited_until, String(macA.rate_limited_until));
+    check('T40.5 macro 未 paused', !macA.paused, String(macA.paused));
+    const circuits40 = (doInstance('state') as any).circuits as Map<string, any>;
+    check('T40.6 DO 无该账户熔断记录 (或已过期)', !circuits40.has(idMacro) || circuits40.get(idMacro).until <= Date.now(), JSON.stringify(Object.fromEntries(circuits40)));
+    const rB = await call('/wire/openai/v1/chat/completions', openaiBody('gpt-4o'));
+    check('T40.7 再次请求 macro 仍被首选 (又 failover 一次)', rB.status === 200 && st().requests.slice(-1)[0].decision === 'failover' && st().requests.slice(-1)[0].failover_attempts === 1, rB.status + ' ' + JSON.stringify(st().requests.slice(-1)[0].decision) + '/' + String(st().requests.slice(-1)[0].failover_attempts));
+    // 切回 on: 同一账户恢复熔断行为 -> 后续请求跳过 macro
+    await saveSettings({ circuit_breaker_mode: 'on' });
+    resetAllCaches();
+    const rC = await call('/wire/openai/v1/chat/completions', openaiBody('gpt-4o'));
+    const lastC = st().requests.slice(-1)[0];
+    check('T40.8 切回 on 后 macro 重新被熔断 (本次仍 failover 一次)', rC.status === 200 && lastC.decision === 'failover' && lastC.failover_attempts === 1, rC.status + ' ' + String(lastC.decision));
+    const macC = st().accounts.find((a: any) => a.id === idMacro);
+    check('T40.9 on 模式 rate_limited_until 置未来', (macC.rate_limited_until ?? 0) > Date.now(), String(macC.rate_limited_until));
+    const rD = await call('/wire/openai/v1/chat/completions', openaiBody('gpt-4o'));
+    check('T40.10 下一请求直接跳过 macro (decision=selected)', st().requests.slice(-1)[0].decision === 'selected', JSON.stringify(st().requests.slice(-1)[0].decision));
+    await saveSettings({ circuit_breaker_mode: 'on' });
+    await patchAccount(idMacro, { disabled: true, priority: 100 });
+    await call('/api/accounts/' + idMacro + '/reset-circuit', { method: 'POST' });
+    resetAllCaches(); clearStale();
+  }
 
   section('T39 一次性导入 /api/admin/import (D1 → DO 迁移)');
   {

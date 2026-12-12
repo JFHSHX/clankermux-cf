@@ -16,6 +16,12 @@ export interface ProxyOptions {
   firstByteTimeoutMs?: number;
   /** 已解析的请求体 (避免二次 JSON.parse) */
   parsedBody?: unknown;
+  /**
+   * 熔断总开关 (默认 true)。false = 永不熔断模式: 跳过 penalize / recover /
+   * 单飞探测等一切熔断状态写入, 账户永不因上游 429/529/首字节超时被隔离,
+   * 仅在本次请求内 failover 换 key。
+   */
+  circuitBreaker?: boolean;
 }
 
 export interface ExecutionContextLike {
@@ -206,6 +212,8 @@ export async function proxyRequest(
   opts: ProxyOptions = {},
 ): Promise<ProxyResult> {
   const started = Date.now();
+  // 熔断总开关: 默认开; 传 false (设置 circuit_breaker_mode=off) 即「永不熔断模式」
+  const circuitBreaker = opts?.circuitBreaker !== false;
   // 超时阈值只解析一次 (P1: 移出 failover 循环)。
   // 2026-12-12 复盘: 这里曾每请求未缓存地读一次 settings (1 行读/请求),
   // D1 读配额紧张时它把故障放大到每个请求都 500 — 现在只用调用方已解析好的值。
@@ -265,7 +273,8 @@ export async function proxyRequest(
     }
 
     // 单飞探测: 若该账户熔断期刚过, 只允许一个探测请求
-    if (acc.rate_limited_until && acc.rate_limited_until <= Date.now()) {
+    // (永不熔断模式下不写熔断态, 也就不存在「刚过熔断期」, 直接跳过)
+    if (circuitBreaker && acc.rate_limited_until && acc.rate_limited_until <= Date.now()) {
       const probe = await store.tryProbe(acc.id, acc.rate_limited_until);
       if (!probe.allowed) {
         if (acc.max_concurrent > 0) await store.releaseSlot(acc.id);
@@ -312,7 +321,8 @@ export async function proxyRequest(
         const consecutive = (acc.consecutive_rate_limits ?? 0) + 1;
         const cooldownMs = Math.min(FIRST_BYTE_COOLDOWN_MS * Math.pow(2, consecutive - 1), 30 * 60_000);
         const until = Date.now() + cooldownMs;
-        try {
+        // 永不熔断模式: 不写任何熔断/冷却字段, 只保留本次 failover 换 key
+        if (circuitBreaker) try {
           // 单次 DO 命令完成 熔断 + 账户冷却字段 (旧版 3 次 D1 写)
           await store.penalize({ accountId: acc.id, until, reason: 'first_byte_timeout', status: 0, consecutive });
           invalidateAccounts(); // 账户状态变了, 立即使 TTL 缓存失效 (否则 5s 内仍会选到坏 key)
@@ -331,7 +341,8 @@ export async function proxyRequest(
     if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
       if (acc.max_concurrent > 0) await store.releaseSlot(acc.id);
       // 单飞探测成功 -> 清熔断 + 清账户冷却 (1 次 DO 命令)
-      if (acc.rate_limited_until) {
+      // 永不熔断模式下从未写过熔断态, 无需恢复
+      if (circuitBreaker && acc.rate_limited_until) {
         await store.probeComplete(acc.id, true);
         if (acc.rate_limited_until <= Date.now()) {
           try {
@@ -352,7 +363,8 @@ export async function proxyRequest(
     if (acc.max_concurrent > 0) await store.releaseSlot(acc.id);
 
     // 429: 熔断该账户 (cooldown + 单飞探测) — 一次 DO 命令完成
-    if (isRL) {
+    // 永不熔断模式下跳过: 仍 failover 换 key, 但账户不被隔离
+    if (isRL && circuitBreaker) {
       const retryAfter = parseRetryAfter(upstreamRes, isRL);
       const reason = upstreamRes.status === 429 ? 'upstream_429' : 'upstream_529';
       const until = Date.now() + retryAfter;
@@ -541,7 +553,9 @@ async function recordAccounting(
         id: crypto.randomUUID(), timestamp: started, method: meta.method, path: meta.path,
         account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
         actual_model: meta.requestedModel, status_code: status, success: 1,
-        error_message: null, response_time_ms: now - started, failover_attempts: 0,
+        error_message: null, response_time_ms: now - started,
+        // 之前这里硬编码 0: 成功路径也要记录真实 failover 次数, 否则日志/统计看不到「429 换 key 后成功」
+        failover_attempts: decision.failover ?? 0,
         prompt_tokens: tokens.input, completion_tokens: tokens.output,
         cache_read_tokens: tokens.cacheRead, cache_creation_tokens: tokens.cacheCreation,
         total_tokens: total, api_key_id: meta.sourceApiKey ?? null,
