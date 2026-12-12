@@ -15,7 +15,8 @@ http.createServer((req, res) => {
   res.setHeader('access-control-allow-origin', '*');
 
   // /chat/completions
-  if (url.includes('/chat/completions')) {
+  const isChat = url.includes('/chat/completions') || url.includes('/messages');
+  if (isChat) {
     // HANG_MS: 延迟 N 毫秒才响应, 模拟上游卡死 (测首字节超时换 key)
     const hangMs = process.env.HANG_MS ? Number(process.env.HANG_MS) : 0;
     if (hangMs > 0) {
@@ -29,8 +30,10 @@ http.createServer((req, res) => {
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       let model = 'unknown';
-      try { model = JSON.parse(body).model || 'unknown'; } catch {}
-      const key = req.headers.authorization || 'none';
+      let streaming = false;
+      try { const j = JSON.parse(body); model = j.model || 'unknown'; streaming = !!j.stream; } catch {}
+      const key = req.headers.authorization || req.headers['x-api-key'] || 'none';
+      const authKind = req.headers.authorization ? 'bearer' : (req.headers['x-api-key'] ? 'x-api-key' : 'none');
 
       if (MODE === 'always429' || (MODE === 'flaky' && count % 2 === 0)) {
         res.statusCode = 429;
@@ -41,6 +44,25 @@ http.createServer((req, res) => {
       if (MODE === 'always500') {
         res.statusCode = 500;
         res.end(JSON.stringify({ error: { message: 'server error', type: 'server_error' }, model }));
+        return;
+      }
+      if (streaming) {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'text/event-stream');
+        res.setHeader('cache-control', 'no-cache');
+        const firstMs = process.env.SSE_FIRST_MS ? Number(process.env.SSE_FIRST_MS) : 0;
+        const send = (chunk) => res.write('data: ' + JSON.stringify(chunk) + '\n\n');
+        if (firstMs > 0) {
+          // 模拟首字节延迟: 只发注释行保活 (测试 waitUntil 不在关键路径)
+          res.write(': warmup\n\n');
+        }
+        setTimeout(() => {
+          send({ id: 'chatcmpl-stream', object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] });
+          send({ id: 'chatcmpl-stream', object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model, choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: null }] });
+          send({ id: 'chatcmpl-stream', object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 } });
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }, firstMs);
         return;
       }
       // 63 个字节约等于 ~16 tokens, 用包含文本的 JSON body 不 stream

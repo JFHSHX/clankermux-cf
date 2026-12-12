@@ -1,17 +1,11 @@
 // 代理引擎 — 转发请求到上游账户, 负载均衡 + 故障转移 + 429 熔断
 import type { Account, RequestMeta, RouteDecision } from '../types';
 import type { Env } from '../env.d';
-import { Db } from '../lib/db';
+import type { StateStore } from '../lib/state-store';
 import { Eligibility } from '../strategies/eligibility';
 import type { LoadBalancer } from '../types';
-import {
-  circuitBreak,
-  tryProbe,
-  probeComplete,
-  acquireSlot,
-  releaseSlot,
-} from '../lib/durable-client';
-import { getAccountsCached, invalidateAccounts } from '../lib/cache';
+import { invalidateAccounts } from '../lib/cache';
+import { loadAccounts } from '../lib/degraded';
 
 export interface ProxyOptions {
   /** 响应返回后仍可执行的上下文 — 落库等非关键工作放这里, 客户端不再等待 */
@@ -208,29 +202,36 @@ function estimateTokensFromParsed(parsed: unknown): { input: number; output: num
  * 主代理入口。返回最终 Response (可能经过 failover)。
  */
 export async function proxyRequest(
-  env: Env, db: Db, meta: RequestMeta, balancer: LoadBalancer, eligibility: Eligibility,
+  env: Env, store: StateStore, meta: RequestMeta, balancer: LoadBalancer, eligibility: Eligibility,
   opts: ProxyOptions = {},
 ): Promise<ProxyResult> {
   const started = Date.now();
-  // 超时阈值只解析一次 (P1: 移出 failover 循环, 不再每轮重读 settings)
-  const fbtFallback = firstByteTimeoutMs(env, await db.getSetting('timeout_first_byte_seconds'));
-  // 账户列表走 TTL 缓存 (默认 5s): 高频请求下 D1 读降为 ~0, 管理 API 写入即时失效
-  const allAccounts = opts?.accounts ?? (await getAccountsCached(() => db.listAccounts(false)));
+  // 超时阈值只解析一次 (P1: 移出 failover 循环)。
+  // 2026-12-12 复盘: 这里曾每请求未缓存地读一次 settings (1 行读/请求),
+  // D1 读配额紧张时它把故障放大到每个请求都 500 — 现在只用调用方已解析好的值。
+  const fbtFallback = opts?.firstByteTimeoutMs ?? firstByteTimeoutMs(env, undefined);
+  // 账户列表走 TTL 缓存 (默认 5s) + serve-stale + env.FALLBACK_ACCOUNTS 兜底:
+  // 高频请求下 D1 读降为 ~0; D1 读配额耗尽时用 last-good/secret 继续服务而不是 500
+  const allAccounts = opts?.accounts ?? (await loadAccounts(env, store));
   if (allAccounts.length === 0) {
-    return finalize(db, meta, null, {
+    return finalize(store, meta, null, {
       status: 503, success: false, error: 'no accounts configured', ms: Date.now() - started,
       strategy: meta.strategy, decision: 'no_accounts', failover: 0, actualModel: meta.requestedModel,
       provider: null,
     });
   }
-  // 用量基线: 一次 IN 查询拿全池用量 (P0b); 请求 token 由 db.addTokens 原子累加,
-  // 读路径不再合并 DO 增量 — 正常请求客户端路径上 0 次 DO 调用 (P1: 无全池串行点)
-  await eligibility.warmUsage(allAccounts);
+  // 用量基线: DO 内全池 usage (state_get, worker 侧 TTL 30s 缓存) — FEFO 看到准实数,
+  // 且正常请求客户端路径上 0 次 DO 调用。读失败不阻塞代理: 降级为空用量 (unknown 桶)。
+  try {
+    await eligibility.warmUsage(allAccounts);
+  } catch (err) {
+    console.error('[usage] warmUsage 失败, 以空用量继续 (降级):', String((err as any)?.message || err));
+  }
 
   // 选出候选 (按优先级)
   const ranked = balancer.rank(allAccounts, meta, eligibility);
   if (ranked.length === 0) {
-    return finalize(db, meta, null, {
+    return finalize(store, meta, null, {
       status: 503, success: false, error: 'all accounts unavailable (paused or circuit-broken)', ms: Date.now() - started,
       strategy: meta.strategy, decision: 'unavailable', failover: 0, actualModel: meta.requestedModel, provider: null,
     });
@@ -253,9 +254,9 @@ export async function proxyRequest(
       };
     }
 
-    // 并发准入
+    // 并发准入 (DO 内存态)
     if (acc.max_concurrent > 0) {
-      const ok = await acquireSlot(env, acc.id, acc.max_concurrent);
+      const ok = await store.acquireSlot(acc.id, acc.max_concurrent);
       if (!ok) {
         lastErr = 'concurrency limit';
         failover++;
@@ -265,9 +266,9 @@ export async function proxyRequest(
 
     // 单飞探测: 若该账户熔断期刚过, 只允许一个探测请求
     if (acc.rate_limited_until && acc.rate_limited_until <= Date.now()) {
-      const probe = await tryProbe(env, acc.id, acc.rate_limited_until);
+      const probe = await store.tryProbe(acc.id, acc.rate_limited_until);
       if (!probe.allowed) {
-        if (acc.max_concurrent > 0) await releaseSlot(env, acc.id);
+        if (acc.max_concurrent > 0) await store.releaseSlot(acc.id);
         lastErr = 'single-flight probe in progress';
         failover++;
         continue;
@@ -311,47 +312,57 @@ export async function proxyRequest(
         const consecutive = (acc.consecutive_rate_limits ?? 0) + 1;
         const cooldownMs = Math.min(FIRST_BYTE_COOLDOWN_MS * Math.pow(2, consecutive - 1), 30 * 60_000);
         const until = Date.now() + cooldownMs;
-        await circuitBreak(env, acc.id, until, 'first_byte_timeout', 0);
-        await db.setRateLimit(acc.id, until, 'first_byte_timeout', consecutive);
-        invalidateAccounts(); // 账户状态变了, 立即使 TTL 缓存失效 (否则 5s 内仍会选到坏 key)
+        try {
+          // 单次 DO 命令完成 熔断 + 账户冷却字段 (旧版 3 次 D1 写)
+          await store.penalize({ accountId: acc.id, until, reason: 'first_byte_timeout', status: 0, consecutive });
+          invalidateAccounts(); // 账户状态变了, 立即使 TTL 缓存失效 (否则 5s 内仍会选到坏 key)
+        } catch (err) {
+          // 熔断状态写库失败不影响本次 failover (D1 写配额/限流时同样不能 500)
+          console.error('[proxy] 首字节超时处置写库失败:', String((err as any)?.message || err));
+        }
       }
       lastErr = isTimeout ? `timeout: ${err.message}` : `network error: ${err?.message ?? 'unknown'}`;
-      if (acc.max_concurrent > 0) await releaseSlot(env, acc.id);
+      if (acc.max_concurrent > 0) await store.releaseSlot(acc.id);
       failover++;
       continue;
     }
 
     // 成功 (2xx) — 完成 relay 并记录用量
     if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
-      if (acc.max_concurrent > 0) await releaseSlot(env, acc.id);
-      // 单飞探测成功 -> 清除熔断
+      if (acc.max_concurrent > 0) await store.releaseSlot(acc.id);
+      // 单飞探测成功 -> 清熔断 + 清账户冷却 (1 次 DO 命令)
       if (acc.rate_limited_until) {
-        await probeComplete(env, acc.id, true);
-        // D1 的 rate_limited_until 已过期: 成功请求证明账户健康, 清掉过期值,
-        // 否则后续每个请求都走探测路径 (DO 侧记录被 alarm 清除时白跑一趟)
+        await store.probeComplete(acc.id, true);
         if (acc.rate_limited_until <= Date.now()) {
-          await db.setRateLimit(acc.id, null, null, 0);
-          invalidateAccounts();
+          try {
+            await store.recover(acc.id);
+            invalidateAccounts();
+          } catch (err) {
+            console.error('[proxy] 恢复账户熔断状态写库失败:', String((err as any)?.message || err));
+          }
         }
       }
-      const final = await relay(env, db, acc, meta, upstreamRes, decision, started, occurred, opts);
+      const final = await relay(env, store, acc, meta, upstreamRes, decision, started, occurred, opts);
       return { ...final, decision };
     }
 
     // 失败: 429 (限流/熔断) | 5xx (服务端)
     const isRL = upstreamRes.status === 429 || upstreamRes.status === 529;
     lastErr = `upstream_${upstreamRes.status}`;
-    if (acc.max_concurrent > 0) await releaseSlot(env, acc.id);
+    if (acc.max_concurrent > 0) await store.releaseSlot(acc.id);
 
-    // 429: 熔断该账户 (cooldown + 单飞探测)
+    // 429: 熔断该账户 (cooldown + 单飞探测) — 一次 DO 命令完成
     if (isRL) {
       const retryAfter = parseRetryAfter(upstreamRes, isRL);
       const reason = upstreamRes.status === 429 ? 'upstream_429' : 'upstream_529';
       const until = Date.now() + retryAfter;
-      await circuitBreak(env, acc.id, until, reason, upstreamRes.status);
-      await db.setRateLimit(acc.id, until, reason, (acc.consecutive_rate_limits ?? 0) + 1);
-      await db.pauseAccount(acc.id, 'rate_limit');
-      invalidateAccounts(); // 同上: 池内成员变化立即对热路径可见
+      try {
+        await store.penalize({ accountId: acc.id, until, reason, status: upstreamRes.status, consecutive: (acc.consecutive_rate_limits ?? 0) + 1 });
+        invalidateAccounts(); // 同上: 池内成员变化立即对热路径可见
+      } catch (err) {
+        // 同上: 处置写库失败不改变本轮 failover 结果
+        console.error('[proxy] 429 处置写库失败:', String((err as any)?.message || err));
+      }
     }
 
     // 读取错误 body (用于 failover 记录)
@@ -361,22 +372,23 @@ export async function proxyRequest(
     // 若还剩可用候选, 继续下一轮; 否则返回最后一个错误状态
     if (i === ranked.length - 1 || failover >= MAX_FAILOVER) {
       const resp = new Response(lastErr, { status: 502, headers: { 'content-type': 'text/plain' } });
-      // 记录失败请求
-      await db.recordRequest({
+      // 记录失败请求 (写失败只丢日志, 不影响返回给客户端的状态)
+      try { await store.recordRequest({
         id: crypto.randomUUID(), timestamp: started, method: meta.method, path: meta.path,
         account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
         actual_model: meta.requestedModel, status_code: resp.status, success: 0,
         error_message: lastErr, response_time_ms: Date.now() - started,
         failover_attempts: failover, api_key_id: meta.sourceApiKey ?? null,
         strategy: meta.strategy, decision: 'failed', affinity_key: meta.affinityKey ?? null,
-      });
+        prompt_tokens: 0, completion_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_tokens: 0,
+      }); } catch (err) { console.error('[proxy] 失败请求日志写库失败:', String((err as any)?.message || err)); }
       await eligibility.resetSession?.call(eligibility, acc, Date.now()); // 清理粘性避免 pin 到坏账户
       return { response: resp, decision: { ...decision, decision: 'failed' } };
     }
   }
 
   // 理论不可达, 兜底
-  return finalize(db, meta, null, {
+  return finalize(store, meta, null, {
     status: 502, success: false, error: lastErr || 'failover exhausted', ms: Date.now() - started,
     strategy: meta.strategy, decision: 'failed', failover, actualModel: meta.requestedModel, provider: null,
   });
@@ -395,7 +407,7 @@ export async function proxyRequest(
  * (同窗口相加/滚动开窗), 不经过 DO — 客户端等待路径上 0 次 DO 调用 (P1)。
  */
 async function relay(
-  env: Env, db: Db, acc: Account, meta: RequestMeta,
+  env: Env, store: StateStore, acc: Account, meta: RequestMeta,
   upstreamRes: Response, decision: RouteDecision, started: number, upstreamMs: number,
   opts: ProxyOptions = {},
 ): Promise<ProxyResult> {
@@ -427,7 +439,7 @@ async function relay(
       cacheCreation: pick(fromBody.cacheCreation, usageFromHeaders.cacheCreation, 0),
     };
     const total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheCreation;
-    schedule(recordAccounting(env, db, acc, meta, decision, started, upstreamRes.status, tokens, total));
+    schedule(recordAccounting(env, store, acc, meta, decision, started, upstreamRes.status, tokens, total));
   };
 
   // ---- 分支 1: 非流式 JSON — 读完 body 精确统计 (body 本身很小) ----
@@ -515,23 +527,31 @@ async function relay(
  * 请求计数原子自增; 请求日志落库。全部不在客户端等待路径上。
  */
 async function recordAccounting(
-  env: Env, db: Db, acc: Account, meta: RequestMeta, decision: RouteDecision,
+  env: Env, store: StateStore, acc: Account, meta: RequestMeta, decision: RouteDecision,
   started: number, status: number,
   tokens: { input: number; output: number; cacheRead: number; cacheCreation: number }, total: number,
 ): Promise<void> {
   const now = Date.now();
-  try { await db.addTokens(acc.id, total, now); } catch (e) { console.error('[usage] addTokens failed', e); }
-  try { await db.touchUsedIncr(acc.id); } catch { /* 计数失败不致命 */ }
-  await db.recordRequest({
-    id: crypto.randomUUID(), timestamp: started, method: meta.method, path: meta.path,
-    account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
-    actual_model: meta.requestedModel, status_code: status, success: 1,
-    error_message: null, response_time_ms: now - started, failover_attempts: 0,
-    prompt_tokens: tokens.input, completion_tokens: tokens.output,
-    cache_read_tokens: tokens.cacheRead, cache_creation_tokens: tokens.cacheCreation,
-    total_tokens: total, api_key_id: meta.sourceApiKey ?? null,
-    strategy: meta.strategy, decision: decision.decision, affinity_key: meta.affinityKey ?? null,
-  });
+  try {
+    // 合并记账 (P0a): usage 增量 + 计数器 + 请求日志, 一次 DO 调用;
+    // 跑在 waitUntil 里, 客户端不等这 1 次 DO 往返 (DO alarm 5s 内批量落盘)
+    await store.recordUsageAndLog({
+      accountId: acc.id, at: now, tokens5h: total, tokensTotal: total,
+      entry: {
+        id: crypto.randomUUID(), timestamp: started, method: meta.method, path: meta.path,
+        account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
+        actual_model: meta.requestedModel, status_code: status, success: 1,
+        error_message: null, response_time_ms: now - started, failover_attempts: 0,
+        prompt_tokens: tokens.input, completion_tokens: tokens.output,
+        cache_read_tokens: tokens.cacheRead, cache_creation_tokens: tokens.cacheCreation,
+        total_tokens: total, api_key_id: meta.sourceApiKey ?? null,
+        strategy: meta.strategy, decision: decision.decision, affinity_key: meta.affinityKey ?? null,
+      },
+    });
+  } catch (err) {
+    // 记账失败只丢日志: 响应已经返回, 客户端不受影响
+    console.error('[usage] recordUsageAndLog failed', err);
+  }
 }
 
 
@@ -564,20 +584,25 @@ function parseRetryAfter(res: Response, isRL: boolean): number {
 }
 
 async function finalize(
-  db: Db, meta: RequestMeta, acc: Account | null, o: {
+  store: StateStore, meta: RequestMeta, acc: Account | null, o: {
     status: number; success: boolean; error: string; ms: number; strategy: string; decision: string;
     failover: number; actualModel?: string | null; provider?: string | null;
   },
 ): Promise<ProxyResult> {
-  await db.recordRequest({
-    id: crypto.randomUUID(), timestamp: Date.now() - o.ms, method: meta.method, path: meta.path,
-    account_id: acc?.id ?? null, provider: acc?.provider ?? o.provider ?? null,
-    requested_model: meta.requestedModel, actual_model: o.actualModel ?? meta.requestedModel,
-    status_code: o.status, success: o.success ? 1 : 0, error_message: o.error,
-    response_time_ms: o.ms, failover_attempts: o.failover,
-    api_key_id: meta.sourceApiKey ?? null, strategy: o.strategy, decision: o.decision,
-    affinity_key: meta.affinityKey ?? null,
-  });
+  try {
+    await store.recordRequest({
+      id: crypto.randomUUID(), timestamp: Date.now() - o.ms, method: meta.method, path: meta.path,
+      account_id: acc?.id ?? null, provider: acc?.provider ?? o.provider ?? null,
+      requested_model: meta.requestedModel, actual_model: o.actualModel ?? meta.requestedModel,
+      status_code: o.status, success: o.success ? 1 : 0, error_message: o.error,
+      response_time_ms: o.ms, failover_attempts: o.failover,
+      api_key_id: meta.sourceApiKey ?? null, strategy: o.strategy, decision: o.decision,
+      affinity_key: meta.affinityKey ?? null,
+      prompt_tokens: 0, completion_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_tokens: 0,
+    });
+  } catch (err) {
+    console.error('[proxy] finalize 记录请求日志失败:', String((err as any)?.message || err));
+  }
   const resp = new Response(JSON.stringify({ error: o.error }), {
     status: o.status, headers: { 'content-type': 'application/json' },
   });

@@ -1,6 +1,6 @@
 // 账户有效性判定 + FEFO 利用率计算
 import type { Account, AccountEligibility, AccountCapacity, UsageWindow } from '../types';
-import type { Db } from '../lib/db';
+import type { StateStore } from '../lib/state-store';
 
 // 熔断 cooldown 短于此值视为"瞬态节流" (保留 prompt cache, 不视为耗尽)
 export const TRANSIENT_COOLDOWN_MS = 15 * 60 * 1000;
@@ -15,7 +15,7 @@ export class Eligibility implements AccountEligibility {
   private budget5h: number;
   private budgetWeekly: number;
 
-  constructor(private db: Db, opts?: { budget5h?: number; budgetWeekly?: number }) {
+  constructor(private db: StateStore, opts?: { budget5h?: number; budgetWeekly?: number }) {
     this.budget5h = opts?.budget5h ?? DEFAULT_5H_TOKEN_BUDGET;
     this.budgetWeekly = opts?.budgetWeekly ?? DEFAULT_WEEKLY_TOKEN_BUDGET;
   }
@@ -23,7 +23,7 @@ export class Eligibility implements AccountEligibility {
   // 单次批量读 (P0b): 一次 IN 查询拿全部账户用量, 替代 N 次 getUsage。
   // deltas: DO 内存中尚未刷盘的用量增量 (winStart/tokens5h/tokensTotal) —
   // 后台批量刷盘前的账, 在这里与 D1 基线合并, 保证 FEFO 看到的是准实数。
-  async warmUsage(accounts: Account[], deltas?: Map<string, { winStart: number; tokens5h: number; tokensTotal: number }>): Promise<void> {
+  async warmUsage(accounts: Account[]): Promise<void> {
     const rows = await this.db.getUsageMany(accounts.map((a) => a.id));
     const now = Date.now();
     const fiveH = 5 * 3600 * 1000;
@@ -33,17 +33,6 @@ export class Eligibility implements AccountEligibility {
         accountId: a.id, window5hStart: null, update5hTokens: 0,
         windowWeeklyStart: null, updateWeeklyTokens: 0, lastUpdated: null,
       };
-      const d = deltas?.get(a.id);
-      if (d && d.winStart > 0 && now - d.winStart < fiveH) {
-        // 与 DO 增量合并: 同一窗口起点则相加; 否则 D1 基线已过期, 以 DO 最新窗口为准
-        if (u.window5hStart != null && now - u.window5hStart < fiveH && u.window5hStart === d.winStart) {
-          u.update5hTokens += d.tokens5h;
-        } else {
-          u.update5hTokens = d.tokens5h;
-        }
-        u.window5hStart = d.winStart;
-        u.lastUpdated = Math.max(u.lastUpdated ?? 0, now);
-      }
       this.usageCache.set(a.id, u);
     }
   }

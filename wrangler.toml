@@ -9,27 +9,19 @@ compatibility_date = "2024-11-01"
 directory = "./web/dist"
 binding = "ASSETS"
 
-# D1 数据库 — 账户 / 请求历史 / 用量 / 设置
-[[d1_databases]]
-binding = "DB"
-database_name = "clankermux"
-database_id = "7a533f99-1e4a-4f1c-9374-6389b89b9956"
-migrations_dir = "schema/migrations"
-
-# Durable Object — 429 熔断 / 单飞探测 / key 池运行时状态
-[durable_objects]
+# Durable Object — 全量状态存储 (替代 D1: 2026-12-12 D1 读配额耗尽事故后迁移)
+# accounts/settings/usage/requests/counters 全在一个 blob, alarm 5s 落盘。
+[[durable_objects]]
 bindings = [
-  { name = "POOL_STATE", class_name = "PoolState" },
-  # 熔断状态 (per-account cooldown / 单飞探测) 由 PoolState 内部管理,
-  # 不需要单独 DO。单飞探测用 {accountId} 分片 + alarm.
+  { name = "STATE_STORE", class_name = "StateStore" },
 ]
 
-# 熔断状态 DO 的存储后端
+# DO 存储后端迁移 (D1 已移除, migrations_dir 一并取消)
 [[migrations]]
-tag = "v1"
-new_sqlite_classes = ["PoolState"]
+tag = "v2"
+new_sqlite_classes = ["StateStore"]
 
-# Cron Triggers — 每天凌晨 2:00 UTC 自动清理 30 天前的请求日志
+# Cron Triggers — 每天凌晨 2:00 UTC 自动清理请求日志 (环形 300 条, 兜底)
 [triggers]
 crons = ["0 2 * * *"]
 

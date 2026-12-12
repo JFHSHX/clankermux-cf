@@ -1,9 +1,9 @@
 // Worker 运行时环境类型定义 (bindings)
-import type { D1Database, DurableObjectNamespace, ExecutionContext } from '@cloudflare/workers-types';
+import type { DurableObjectNamespace, ExecutionContext } from '@cloudflare/workers-types';
 
 export type Env = {
-  DB: D1Database;
-  POOL_STATE: DurableObjectNamespace;
+  /** 全量状态 DO (账户/设置/用量/日志/计数) — 替代 D1 (2026-12-13 迁移) */
+  STATE_STORE: DurableObjectNamespace;
   ASSETS: Fetcher;
   // 可选配置 (vars / secrets)
   DASHBOARD_PASSWORD?: string;
@@ -15,6 +15,13 @@ export type Env = {
   LB_SESSION_DURATION_HOURS?: string;
   // ---- 首字节超时 (秒): 上游超过该时间未返回响应头则换 key 重试, 默认 60 ----
   TIMEOUT_FIRST_BYTE_SECONDS?: string;
+  // ---- 降级兜底账户 (JSON 数组 of Account) ----
+  // DO 读不可用且无 last-good 缓存时, /wire 用它继续服务。
+  // 用 `wrangler secret put FALLBACK_ACCOUNTS` 注入; 内容与 accounts 行同构的子集。
+  FALLBACK_ACCOUNTS?: string;
+  // ---- 部署 bootstrap (一次性) ----
+  // 迁移脚本生成的 state blob JSON (<5KB): DO 冷启动且存储为空时导入, 之后删除该 secret。
+  STATE_BOOTSTRAP?: string;
 };
 
 export type RouteContext = {

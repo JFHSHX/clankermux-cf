@@ -2,20 +2,15 @@ name = "clankermux-cf"
 main = "src/index.ts"
 compatibility_date = "2024-11-01"
 
-[[d1_databases]]
-binding = "DB"
-database_name = "clankermux"
-database_id = "7a533f99-1e4a-4f1c-9374-6389b89b9956"
-migrations_dir = "schema/migrations"
-
-[durable_objects]
+# 本地 workerd 验证 (无前端 Assets): DO 状态存储 + 上游 stub
+[[durable_objects]]
 bindings = [
-  { name = "POOL_STATE", class_name = "PoolState" },
+  { name = "STATE_STORE", class_name = "StateStore" },
 ]
 
 [[migrations]]
-tag = "v1"
-new_sqlite_classes = ["PoolState"]
+tag = "v2"
+new_sqlite_classes = ["StateStore"]
 
 [vars]
 STRATEGY = "fefo"

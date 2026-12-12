@@ -8,7 +8,7 @@
 - **负载均衡**：FEFO、least-busy、round-robin、session、priority；支持会话粘性和策略模拟。
 - **高可用**：首字节超时、故障转移、429/529 熔断、单飞恢复探测、指数退避。
 - **并发控制**：按账户设置 `max_concurrent`，由分片 Durable Object 管理在途槽位。
-- **低开销记账**：响应后通过 `waitUntil` 异步写日志；token 用量使用一条原子 D1 UPSERT 累加。
+- **低开销记账**：响应后通过 `waitUntil` 异步写日志；用量、计数、请求日志合并成 Durable Object 的一次 `record` 命令。
 - **管理面板**：账户、策略、模型、用量、请求日志和熔断状态集中管理。
 - **日志维护**：可按设置关闭请求日志；支持导出、清理及每天 02:00 UTC 自动裁剪。
 
@@ -17,12 +17,11 @@
 | 组件 | 用途 |
 | --- | --- |
 | Cloudflare Worker + Hono | 代理、管理 API、鉴权、策略调度 |
-| D1 | 账户、设置、用量窗口、请求日志 |
-| Durable Object `PoolState` | 熔断、单飞探测、并发槽；按 accountId 哈希到 16 个分片 |
+| Durable Object `StateStore` | 账户、设置、用量窗口、请求日志、计数、熔断、并发槽；单实例单 blob（替代 D1，见下方迁移说明） |
 | Workers Assets | 托管 Vite + React 管理面板 |
-| GitHub Actions | 类型检查、前端构建、Worker 部署、D1 远程迁移 |
+| GitHub Actions | 类型检查、前端构建、Worker 部署 |
 
-正常代理热路径不调用 Durable Object；只有熔断、恢复探测或启用并发限制时才访问对应账户的分片。
+正常代理热路径 0 次 DO 调用：worker 侧对设置（3s）、账户（5s）、用量（30s）做 TTL 缓存 + serve-stale 兜底；只有熔断变更、停机恢复或并发准入时才访问 DO。
 
 ## 环境要求
 
@@ -38,8 +37,8 @@ git clone https://github.com/<你的GitHub用户名>/clankermux-cf.git
 cd clankermux-cf
 npm ci
 
-# 初始化本地 D1
-npx wrangler d1 migrations apply clankermux --local
+# 本地回归 (Node 直驱 worker 源码, 不依赖 workerd / D1 / DO)
+npm run test:local
 
 # 同时启动 Worker 与前端开发服务器
 npm run dev
@@ -52,7 +51,7 @@ npm run build:web
 npm run preview
 ```
 
-`wtest.toml` 是不带前端 Assets 的本地验证配置，可用于仅验证 Worker、D1 和 Durable Object：
+`wtest.toml` 是不带前端 Assets 的本地验证配置，可用于仅验证 Worker 与 Durable Object：
 
 ```bash
 npx wrangler dev --config wtest.toml --local
@@ -68,19 +67,17 @@ npm run build:web       # 构建管理面板
 npx wrangler deploy --dry-run --outdir tmp-dry
 ```
 
-本地回归覆盖基本代理、异步记账、429 故障转移、SSE 首 chunk 透传、缓存失效、模型单飞、并发用量原子累加等场景。当前为 **30 passed / 0 failed**。
+本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级等场景。当前为 **53 passed / 0 failed**。
 
 ## 部署
 
-### 1. 准备 D1
-
-`wrangler.toml` 已包含本项目的 `database_name` 和 `database_id`。如果你在其他 Cloudflare 账户部署，请创建自己的数据库并替换这两个值：
+### 1. 首次部署
 
 ```bash
-npx wrangler login
-npx wrangler d1 create clankermux
-npx wrangler d1 migrations apply clankermux --remote
+npm run deploy
 ```
+
+部署后首次请求会自动创建 Durable Object 空状态；在面板里添加上游账户即可开始使用。如果要把旧 D1 的数据搬过来，按下面的「D1 → Durable Object 迁移」执行。
 
 ### 2. 手动部署
 
@@ -95,12 +92,6 @@ npm run build:web
 npx wrangler deploy
 ```
 
-首次部署或数据库结构有更新时，再执行：
-
-```bash
-npx wrangler d1 migrations apply clankermux --remote
-```
-
 部署后可在 Cloudflare Dashboard 的 **Workers 和 Pages → clankermux-cf → 域** 中绑定自定义域名。
 
 ### 3. GitHub Actions 自动部署
@@ -111,7 +102,7 @@ npx wrangler d1 migrations apply clankermux --remote
 
 | Secret | 说明 |
 | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | Cloudflare API Token；建议使用 Edit Cloudflare Workers 模板，并确保对目标账户有 D1 编辑权限 |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API Token；建议使用 Edit Cloudflare Workers 模板，并确保对目标账户有 Workers + Durable Objects 权限 |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare 账户 ID，可在 Dashboard 域名或账户首页找到 |
 
 > **注意**：当前工作流没有声明 `environment`，因此必须添加到 **Repository secrets（仓库机密）**。只添加 Environment secrets（环境机密）不会注入此工作流。
@@ -122,7 +113,6 @@ CI 依次执行：
 2. `npx tsc --noEmit`
 3. `npm run build:web`
 4. `npx wrangler deploy`
-5. `npx wrangler d1 migrations apply clankermux --remote`
 
 缺少 Secrets 时不要修改代码来绕过；补齐仓库机密后选择 **Re-run failed jobs** 即可。
 
@@ -165,6 +155,29 @@ x-admin-token: <DASHBOARD_PASSWORD>
 ```
 
 `request_logging_enabled=false` 时停止记录新请求日志，但 token 用量窗口仍会继续累计。
+
+## D1 → Durable Object 迁移（2026-12）
+
+背景：D1 免费版每日行读配额在 2026-12-12 耗尽，`/wire` 出现 502。存储整体迁移到单个 Durable Object（name = `state`）：
+
+- 单实例、单 blob：`accounts / settings / usage / requests(环形 300) / counters`；冷启动 `blockConcurrencyWhile` 读 1 行，alarm 5s + 内联节流（≤4 写/秒）落盘。
+- worker 侧 TTL 缓存（设置 3s / 账户 5s / 用量 30s）+ serve-stale + `FALLBACK_ACCOUNTS` 兜底：DO 不可用时 `/wire` 仍能服务。
+- 记账 1 个 `record`、处置 1 个 `penalize`，热路径 0 DO 调用；面板统计缓存 5 分钟，避免聚合查询打爆存储。
+
+把旧 D1 数据搬过来（一次性，需要 Cloudflare API token，别把 token 写进仓库）：
+
+```bash
+export CLOUDFLARE_API_TOKEN=...
+export CLOUDFLARE_ACCOUNT_ID=...
+export D1_DATABASE_ID=...
+npm run migrate:d1            # dry-run：打印 accounts/settings/usage/requests 行数与 blob 大小
+npm run migrate:d1 -- --apply # 写 local-test/state-bootstrap.json
+wrangler secret put STATE_BOOTSTRAP --from-file=local-test/state-bootstrap.json
+npm run deploy                # DO 冷启动且存储为空时自动导入
+wrangler secret delete STATE_BOOTSTRAP   # 导入完成后立即删除（内含明文 api_key）
+```
+
+> `state-bootstrap.json` 含明文上游 Key，导入后从工作区删除，不要提交。
 
 ## 使用示例
 
@@ -221,18 +234,17 @@ curl https://clankermux.example.com/api/accounts \
 
 | 指标 | 优化前 | 当前 |
 | --- | ---: | ---: |
-| 每请求 D1 读 | 6.0–7.0 | 2.1 |
+| 每请求状态读（DO/缓存） | 6.0–7.0（D1） | 0.0（TTL 缓存） |
 | 正常热路径每请求 DO 调用 | 2.0 | 0.0 |
-| 25ms D1 写延迟对 TTFB 的影响 | +57～+80ms | 约 -2～-14ms（噪声范围内） |
+| 25ms 状态写延迟对 TTFB 的影响 | +57～+80ms（D1） | 约 -2～-14ms（异步记账不进等待路径） |
 | 本地回归 | 基线存在失败项 | 30 passed / 0 failed |
 
 关键实现：
 
 - JSON 响应只解析一次，SSE 用 `TransformStream` tee 透传，不为记账阻塞首 chunk。
 - 记账通过 `execCtx.waitUntil` 移出客户端等待路径。
-- 全池用量用一次 `IN` 查询批量读取；账户和设置使用短 TTL 缓存。
-- 用量写入使用原子 UPSERT，同一 5 小时窗口累加、跨窗口重置，避免并发丢失更新。
-- DO 按 accountId 稳定哈希为 `pool-a`～`pool-p` 共 16 个分片，消除全池单实例串行点。
+- 全池状态读合并为一次 `state_get`；账户、设置、用量使用短 TTL 缓存 + serve-stale 兜底。
+- 用量写入合并进一次 `record` 命令：同一 5 小时窗口累加、跨窗口清零，避免并发丢失更新；落盘由 alarm(5s) + 内联节流(≤4 写/秒) 双保险。
 - 模型列表刷新使用 single-flight + `Promise.allSettled`，单个坏上游不会拖垮面板。
 
 ## 目录结构
@@ -241,13 +253,13 @@ curl https://clankermux.example.com/api/accounts \
 .
 ├── src/
 │   ├── api/               # 管理 API、鉴权与账户加密
-│   ├── lib/               # D1、缓存、Durable Object 客户端
+│   ├── lib/               # StateStore DO 客户端、缓存、降级兜底
 │   ├── proxy/             # 上游转发、流式透传、故障转移、记账
 │   ├── strategies/        # 负载均衡与可用性判断
-│   ├── state-durable-object.ts
+│   ├── state-store-do.ts
 │   └── index.ts           # Worker 入口
 ├── web/                   # React + Vite 管理面板
-├── schema/migrations/     # D1 迁移
+├── local-test/migrate-d1.mjs # 一次性 D1 → state blob 迁移脚本
 ├── local-test/            # Node 回归 harness 与 stub 上游
 ├── scripts/               # 本地辅助脚本
 ├── .github/workflows/     # 自动部署

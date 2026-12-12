@@ -1,10 +1,10 @@
 // 管理 API — 账户池 CRUD + 策略设置 + 用量 + 审计
 import { Hono } from 'hono';
 import type { Env } from '../env.d';
-import { Db } from '../lib/db';
+import { getStateStore } from '../lib/state-store';
+import type { StateStore } from '../lib/state-store';
 import { buildBalancer } from '../strategies';
 import { Eligibility } from '../strategies/eligibility';
-import { snapshotAll, doResetAll } from '../lib/durable-client';
 import { invalidateSettings, invalidateAccounts } from '../lib/cache';
 import { modelsUrlFor, modelsAuthFor } from '../proxy/proxy';
 import type { Account } from '../types';
@@ -13,6 +13,13 @@ import { crypto } from './_crypto';
 type Bindings = { Bindings: Env };
 
 export const api = new Hono<Bindings>();
+
+// 统一错误出口: D1/上游异常返回 JSON (带原因) 而不是纯文本 500 —
+// 面板能识别并展示, 排障时不用猜 (2026-12-12 事故: 面板只看到 "Internal Server Error")
+api.onError((err, c) => {
+  console.error('[api] handler error:', err);
+  return c.json({ error: String((err as any)?.message || err), degraded: true }, 503);
+});
 
 // 简单认证: 若配置了 DASHBOARD_PASSWORD, 管理接口需要 x-admin-token
 api.use('*', async (c, next) => {
@@ -41,14 +48,14 @@ const STRATEGY_DEFAULTS: Record<string, unknown> = {
 };
 
 api.get('/settings', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const stored = await db.getAllSettings();
   const merged = { ...STRATEGY_DEFAULTS, ...stored };
   return c.json(merged);
 });
 
 api.put('/settings', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const body = await c.req.json().catch(() => ({}));
   const keys = Object.keys(STRATEGY_DEFAULTS);
   for (const k of keys) {
@@ -60,7 +67,7 @@ api.put('/settings', async (c) => {
 
 // ---------- 账户 ----------
 api.get('/accounts', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const accounts = await db.listAccounts(true);
   // 附加利用率
   const el = new Eligibility(db);
@@ -69,14 +76,14 @@ api.get('/accounts', async (c) => {
   const safe = accounts.map((a) => ({ ...a, api_key: a.api_key ? '••••••••' : null, enc_key: a.enc_key ? '••••••••' : null, utilization: Math.round(el.utilization(a, Date.now())) }));
   // 附加熔断快照
   let circuits: Record<string, any> = {};
-  try { circuits = (await snapshotAll(c.env)).circuits ?? {}; } catch { /* DO 可能未就绪 */ }
+  try { circuits = (await getStateStore(c.env).snapshotAll()).circuits ?? {}; } catch { /* DO 可能未就绪 */ }
   const enriched = safe.map((a) => ({ ...a, circuit: circuits[a.id] ?? null }));
   return c.json(enriched);
 });
 
 // 创建账户
 api.post('/accounts', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const body = await c.req.json().catch(() => ({}));
   if (!body.name) return c.json({ error: 'name required' }, 400);
   const id = crypto.randomUUID();
@@ -99,7 +106,7 @@ api.post('/accounts', async (c) => {
 });
 
 api.put('/accounts/:id', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const id = c.req.param('id');
   const body = await c.req.json().catch(() => ({}));
   const patch: Partial<Account> = {};
@@ -127,61 +134,83 @@ api.put('/accounts/:id', async (c) => {
 });
 
 api.delete('/accounts/:id', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   await db.deleteAccount(c.req.param('id'));
   invalidateAccounts();
   return c.json({ ok: true });
 });
 
 api.post('/accounts/:id/pause', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   await db.pauseAccount(c.req.param('id'), 'manual');
   invalidateAccounts();
   return c.json({ ok: true });
 });
 
 api.post('/accounts/:id/resume', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   await db.resumeAccount(c.req.param('id'));
   invalidateAccounts();
   return c.json({ ok: true });
 });
 
 api.post('/accounts/:id/reset-circuit', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   await db.resumeAccount(c.req.param('id'));
   invalidateAccounts();
   return c.json({ ok: true });
 });
 
 // ---------- 用量 / 统计 ----------
+// 面板统计是 D1 读配额的最大消耗点 (4 个聚合查询扫 requests 表)。现:
+//  - 响应缓存 5 分钟 (同一 hours 参数): 面板反复刷新不再打 D1
+//  - total 计数单独 30 分钟缓存 (唯一全表扫描)
+//  - 默认窗口从 1h 放宽到 24h (窗口内行数固定, 与窗口大小无关的成本是缓存命中率)
+const STATS_CACHE_TTL_MS = 5 * 60 * 1000;
+const STATS_TOTAL_TTL_MS = 30 * 60 * 1000;
+const statsCache = new Map<string, { value: Record<string, unknown>; expiresAt: number }>();
+let statsTotalCache: { value: number; expiresAt: number } | null = null;
+
+// 测试钩子: 清空面板统计缓存 (验证 DO 不可用时的降级路径)
+export function __clearStatsCache(): void { statsCache.clear(); statsTotalCache = null; }
+
 api.get('/stats', async (c) => {
-  const db = new Db(c.env.DB);
-  const hours = parseInt(c.req.query('hours') || '1', 10);
-  const from = Date.now() - hours * 3600 * 1000;
-  const pool = await db.poolStats(from);
+  const db = getStateStore(c.env);
+  const hours = Math.max(1, Math.min(24 * 30, parseInt(c.req.query('hours') || '24', 10) || 24));
+  const now = Date.now();
+  const cacheKey = `stats:${hours}`;
+  const hit = statsCache.get(cacheKey);
+  if (hit && hit.expiresAt > now) return c.json({ ...hit.value, cached: true });
+
+  const from = now - hours * 3600 * 1000;
+  if (!statsTotalCache || statsTotalCache.expiresAt <= now) {
+    statsTotalCache = { value: await db.countRequestsAll(), expiresAt: now + STATS_TOTAL_TTL_MS };
+  }
+  const pool = await db.poolStats(from, statsTotalCache.value);
   // 附账户利用率
   const accounts = await db.listAccounts(false);
   const el = new Eligibility(db);
   await el.warmUsage(accounts);
   const utilization = accounts.map((a) => ({ id: a.id, name: a.name, utilization: Math.round(el.utilization(a, Date.now())), capacity: el.capacity ? el.capacity(a, Date.now()) : null }));
-  return c.json({ ...pool, utilization });
+  const value = { ...pool, utilization, cached: false };
+  statsCache.set(cacheKey, { value, expiresAt: now + STATS_CACHE_TTL_MS });
+  return c.json(value);
 });
 
 api.get('/requests', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const limit = Math.min(parseInt(c.req.query('limit') || '50', 10), 200);
   return c.json({ requests: await db.recentRequests(limit) });
 });
 
 api.delete('/requests', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   await db.clearRequests();
   return c.json({ ok: true });
 });
 
 api.post('/requests/prune', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const body = await c.req.json().catch(() => ({}));
   const keepDays = Math.max(1, Math.min(365, parseInt(String(body.keepDays || '30'), 10)));
   const deleted = await db.pruneRequests(keepDays);
@@ -190,7 +219,7 @@ api.post('/requests/prune', async (c) => {
 
 // ---------- 熔断状态 ----------
 api.get('/circuits', async (c) => {
-  const snap = await snapshotAll(c.env);
+  const snap = await getStateStore(c.env).snapshotAll();
   return c.json(snap);
 });
 
@@ -335,11 +364,11 @@ async function fetchModelsForAccount(env: Env, acc: Account): Promise<AccountMod
 // 单飞: 并发 refresh (含 ?refresh=1 连点) 只放行一次真实上游扇出, 其余复用同一 Promise
 let modelsRefreshInflight: Promise<{ version: number; per_account: AccountModels[]; fetched_at: number }> | null = null;
 
-async function refreshAllModels(env: Env, db: Db): Promise<{ version: number; per_account: AccountModels[]; fetched_at: number }> {
+async function refreshAllModels(env: Env, store: StateStore): Promise<{ version: number; per_account: AccountModels[]; fetched_at: number }> {
   if (modelsRefreshInflight) return modelsRefreshInflight;
   const run = async () => {
-    const accounts = await db.listAccounts(false);
-    const usable = accounts.filter((a) => a.api_key || a.enc_key);
+    const accounts = await store.listAccounts(false);
+    const usable = accounts.filter((a: any) => a.api_key || a.enc_key);
     // allSettled: 单个上游拖 15s 超时不拖垮整个面板 (P2)
     const settled = await Promise.allSettled(usable.map((a) => fetchModelsForAccount(env, a)));
     const perAccount: AccountModels[] = settled.map((r, i) =>
@@ -351,7 +380,7 @@ async function refreshAllModels(env: Env, db: Db): Promise<{ version: number; pe
           },
     );
     const result = { version: MODELS_CACHE_VERSION, per_account: perAccount, fetched_at: Date.now() };
-    await db.setSetting(MODELS_CACHE_KEY, JSON.stringify(result));
+    await store.setSetting(MODELS_CACHE_KEY, JSON.stringify(result));
     invalidateSettings();
     return result;
   };
@@ -383,7 +412,7 @@ function aggregateModels(data: { version?: number; per_account: AccountModels[];
 }
 
 api.get('/models', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const refresh = c.req.query('refresh') === '1';
   let data: { version?: number; per_account: AccountModels[]; fetched_at: number } | null = null;
   if (!refresh) {
@@ -400,25 +429,20 @@ api.get('/models', async (c) => {
 });
 
 api.post('/models/refresh', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const data = await refreshAllModels(c.env, db);
   return c.json(aggregateModels(data));
 });
 
 api.post('/reset-all', async (c) => {
-  const db = new Db(c.env.DB);
-  await doResetAll(c.env);
-  // 恢复所有熔断暂停的账户
-  const accounts = await db.listAccounts(true);
-  for (const a of accounts) {
-    if (a.pause_reason === 'rate_limit') await db.resumeAccount(a.id);
-  }
+  // 单次 DO resetAll: 熔断快照 + 计数器 + 自动恢复限流暂停账户
+  await getStateStore(c.env).resetAll();
   return c.json({ ok: true });
 });
 
 // ---------- 轮换预览 ----------
 api.post('/preview', async (c) => {
-  const db = new Db(c.env.DB);
+  const db = getStateStore(c.env);
   const body = await c.req.json().catch(() => ({}));
   const strategy = body.strategy ?? 'fefo';
   const durationHours = body.session_duration_hours ?? 5;

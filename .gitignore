@@ -26,3 +26,6 @@ vite.config.ts.*.tmp*
 local-test/.build/
 tmp-dry/
 usage-check.sql
+
+# D1 → DO 迁移产物 (含明文上游 Key, 绝不提交)
+local-test/state-bootstrap.json

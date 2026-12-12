@@ -6,12 +6,12 @@
 //   /                     前端仪表盘 (静态资源, 由 build 产物提供)
 import { Hono } from 'hono';
 import type { Env } from './env.d';
-import { Db } from './lib/db';
+import { getStateStore } from './lib/state-store';
 import { buildBalancer } from './strategies';
 import { Eligibility } from './strategies/eligibility';
 import { proxyRequest } from './proxy/proxy';
 import { api } from './api';
-import { getSettingsCached } from './lib/cache';
+import { loadSettings, loadAccounts } from './lib/degraded';
 import { firstByteTimeoutMs } from './proxy/proxy';
 import type { RequestMeta, LoadBalancingStrategy } from './types';
 
@@ -62,7 +62,7 @@ app.get('*', async (c) => {
       '<div style="text-align:center"><h1>ClankerMux Worker</h1>' +
       '<p>未构建前端. 请先运行 <code>npm run build:web</code> 或部署完整产物.</p>' +
       '<p>代理端点: <code>/wire/openai/v1/chat/completions</code></p>' +
-      '<p>管理 API: <code>/api</code></p></div></body></html>',
+      '<p>管理 API: <code>/api</code></p></div></div></body></html>',
     { status: 200, headers: { 'content-type': 'text/html' } },
   );
 });
@@ -83,10 +83,11 @@ function handleWire(provider: 'openai' | 'anthropic') {
   return async (c: any) => {
     const env: Env = c.env;
     const req: Request = c.req.raw;
-    const db = new Db(env.DB);
+    const store = getStateStore(env);
 
-    // 读取轮换策略设置 (TTL 缓存, 默认 3s; 管理面板写入即时失效)
-    const settings = await getSettingsCached(() => db.getAllSettings());
+    // 读取轮换策略设置 (TTL 缓存 3s + serve-stale; DO 读不可用时降级为内置默认值,
+    // 不让状态存储故障把代理整体打死 — 2026-12-12 事故复盘, 同套降级策略沿用)
+    const settings = await loadSettings(env, store);
     const strategy = (settings.strategy ?? env.STRATEGY ?? 'fefo') as LoadBalancingStrategy;
     const sessionHours = Number(settings.session_duration_hours ?? 5);
     const budget5h = Number(settings.fefo_budget_5h ?? 500_000);
@@ -95,7 +96,7 @@ function handleWire(provider: 'openai' | 'anthropic') {
     // 必须用 getBalancer (实例缓存): 轮询游标 / FEFO lastPickedAt / 会话粘性
     // 都是实例态, 每请求新建实例会重置状态 -> 轮换永不生效, 永远选第一个 key。
     const balancer = getBalancer(strategy, sessionHours);
-    const eligibility = new Eligibility(db, { budget5h, budgetWeekly });
+    const eligibility = new Eligibility(store, { budget5h, budgetWeekly });
 
     // 组装请求元数据 — body 只解析一次, 复用给估算与 requestedModel (P2)
     const body = req.method === 'GET' || req.method === 'HEAD' ? '' : await req.text();
@@ -120,7 +121,7 @@ function handleWire(provider: 'openai' | 'anthropic') {
       affinityKey: sourceApiKey,
     };
 
-    const result = await proxyRequest(env, db, meta, balancer, eligibility, {
+    const result = await proxyRequest(env, store, meta, balancer, eligibility, {
       execCtx: c.executionCtx ?? null,
       parsedBody: parsed,
       firstByteTimeoutMs: firstByteTimeoutMs(env, settings.timeout_first_byte_seconds),
@@ -131,15 +132,15 @@ function handleWire(provider: 'openai' | 'anthropic') {
 
 export default app;
 
-// DO 导出 (wrangler 需要)
-export { PoolState } from './state-durable-object';
+// StateStore DO 导出 (wrangler 需要)
+export { StateStore } from './state-store-do';
 
-// Scheduled handler: 每天凌晨自动清理 30 天前的请求日志
+// Scheduled handler: 每天凌晨自动清理请求日志 (环形缓冲之外的兜底)
 export async function scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
   if (event.cron === '0 2 * * *') {  // 每天凌晨 2:00 UTC
-    const db = new Db(env.DB);
+    const store = getStateStore(env);
     try {
-      const deleted = await db.pruneRequests(30);
+      const deleted = await store.pruneRequests(30);
       console.log(`[Scheduled] Pruned ${deleted} request logs older than 30 days`);
     } catch (err) {
       console.error('[Scheduled] Prune failed:', err);

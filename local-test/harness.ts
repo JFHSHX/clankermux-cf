@@ -1,160 +1,159 @@
-// 本地测试 harness — workerd 在 Android proot 下无法启动 (tcmalloc 需要 1GB 对齐 mmap,
-// 48-bit 地址空间假设在 proot/Android 不成立), 因此不依赖 wrangler/miniflare:
-//   - 直接以 Node 驱动打包后的 worker 源码 (真实代码路径, 与线上同一份代码)
-//   - D1 用 sql.js (真实 SQLite 语义 + schema/migrations)
-//   - DO 用内存实现 (同 key 串行, 与 Cloudflare 保证一致)
-//   - ExecutionContext 收集 waitUntil 任务, 便于 drain 后校验异步落库结果
-import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+// 本地测试 harness — Node 直驱 Cloudflare Worker 源码 (D1/DO 全 JS 替身)
+//
+// 「去 D1 迁 DO」后 (2026-12-13):
+//   - env.DB (JsD1/sql.js) 彻底移除 → 无 D1 绑定
+//   - env.STATE_STORE 绑定这里实现的 JsStateNamespace: 真跑打包进来的
+//     src/state-store-do.ts 的 StateStore 类 (内存 storage + 手动 alarm)
+//   - 计量: stateReads (storage.get), stateWrites (storage.put), doCalls (DO fetch)
+//   - killDO(name) 模拟 isolate 被逐出 → 下次 get() 冷启动, blob 从 storage 读回
+//   - fireAlarm(name) 手动触发 DO alarm() (生产由 runtime 每 5s 唤醒)
+//   - setStateReadFailure(on) 模拟 DO/storage 不可用 (复现 2026-12-12 事故形态)
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
 
-const require = createRequire(import.meta.url);
-const initSqlJs = require('sql.js');
-const SQL = await initSqlJs();
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const migrationSql = readFileSync(path.resolve(here, '../../schema/migrations/0001_initial.sql'), 'utf8');
-
-// ---------------- 指标 (每次代理请求的 D1/DO 开销) ----------------
+// ---------------- 计量 ----------------
 export interface Metrics {
-  d1Reads: number; d1Writes: number; doCalls: number;
-  d1ReadsBySql: Record<string, number>;
-  d1WritesBySql: Record<string, number>;
+  stateReads: number; stateWrites: number; doCalls: number;
+  stateReadsFailures: number;
 }
-export const metrics: Metrics = { d1Reads: 0, d1Writes: 0, doCalls: 0, d1ReadsBySql: {}, d1WritesBySql: {} };
+export const metrics: Metrics = { stateReads: 0, stateWrites: 0, doCalls: 0, stateReadsFailures: 0 };
 export function resetMetrics(): void {
-  metrics.d1Reads = 0; metrics.d1Writes = 0; metrics.doCalls = 0;
-  metrics.d1ReadsBySql = {}; metrics.d1WritesBySql = {};
+  metrics.stateReads = 0; metrics.stateWrites = 0; metrics.doCalls = 0; metrics.stateReadsFailures = 0;
 }
-// 模拟 D1 写延迟 (环境变量 D1_WRITE_LATENCY_MS; 默认 0 = 不模拟)
-let D1_WRITE_LATENCY_MS = Number(process.env.D1_WRITE_LATENCY_MS ?? 0);
-// 运行时切换 D1 写延迟 (测试用它做 A/B: 开延迟 vs 不开延迟, 看客户端 TTFB 是否被记账拖住)
-export function setD1WriteLatency(ms: number): void { D1_WRITE_LATENCY_MS = Math.max(0, ms); }
-function bump(map: Record<string, number>, sql: string): void {
-  const key = sql.replace(/\s+/g, ' ').trim().slice(0, 60);
-  map[key] = (map[key] ?? 0) + 1;
+let STATE_WRITE_LATENCY_MS = Number(process.env.STATE_WRITE_LATENCY_MS ?? 0);
+let STATE_READ_FAILURE = false;
+let DO_FAILURE = false; // 模拟 DO RPC 不可用 (worker→DO 请求直接失败)
+export function setStateWriteLatency(ms: number): void { STATE_WRITE_LATENCY_MS = Math.max(0, ms); }
+export function setStateReadFailure(on: boolean): void { STATE_READ_FAILURE = on; }
+export function setDOFailure(on: boolean): void { DO_FAILURE = on; }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------- DO storage 替身 (按 DO 名隔离, 跨实例"持久") ----------------
+const backing = new Map<string, Map<string, any>>();
+const instances = new Map<string, any>();
+const loads = new Map<string, Promise<void>>();
+/** 手动触发的 alarm 目标时刻 (不自动定时: 测试按需 fireAlarm) */
+const alarms = new Map<string, number>();
+
+function storeFor(name: string): Map<string, any> {
+  let m = backing.get(name);
+  if (!m) { m = new Map(); backing.set(name, m); }
+  return m;
 }
 
-// ---------------- D1 (sql.js) ----------------
-class JsStmt {
-  constructor(private db: any, private sql: string, private params: any[] = []) {}
-  bind(...p: any[]) { return new JsStmt(this.db, this.sql, p); }
-  private rows(): any[] {
-    const st = this.db.prepare(this.sql);
-    try {
-      st.bind(this.params);
-      const out: any[] = [];
-      while (st.step()) out.push(st.getAsObject());
-      return out;
-    } finally { st.free(); }
-  }
-  private exec(): void {
-    const st = this.db.prepare(this.sql);
-    try { st.bind(this.params); st.step(); } finally { st.free(); }
-  }
-  async all<T = any>(): Promise<{ results: T[] }> { metrics.d1Reads++; bump(metrics.d1ReadsBySql, this.sql); return { results: this.rows() as T[] }; }
-  async first<T = any>(): Promise<T | null> { metrics.d1Reads++; bump(metrics.d1ReadsBySql, this.sql); return (this.rows()[0] ?? null) as T | null; }
-  async run(): Promise<{ success: boolean; meta: { changes: number } }> {
-    metrics.d1Writes++; bump(metrics.d1WritesBySql, this.sql);
-    // D1 写延迟模拟 (默认 0; 设 D1_WRITE_LATENCY_MS=25 可把记账是否在关键路径上量化)
-    if (D1_WRITE_LATENCY_MS > 0) await new Promise((r) => setTimeout(r, D1_WRITE_LATENCY_MS));
-    this.exec();
-    return { success: true, meta: { changes: this.db.getRowsModified() } };
+export class JsStateNamespace {
+  constructor(private Ctor: any) {}
+  idFromName(name: string): any { return { name }; }
+  get(id: { name?: string } | string): any {
+    const name = typeof id === 'string' ? id : (id?.name ?? 'state');
+    let inst = instances.get(name);
+    if (!inst) {
+      const ns = this;
+      const Ctor = ns.Ctor;
+      const stateLike = {
+        storage: {
+          async get<T>(key: string): Promise<T | null> {
+            if (STATE_READ_FAILURE) { metrics.stateReadsFailures++; throw new Error('simulated storage failure (' + name + '/' + key + ')'); }
+            metrics.stateReads++;
+            return (storeFor(name).get(key) ?? null) as T | null;
+          },
+          async put(key: string, value: unknown): Promise<void> {
+            if (STATE_WRITE_LATENCY_MS > 0) await sleep(STATE_WRITE_LATENCY_MS);
+            metrics.stateWrites++;
+            storeFor(name).set(key, JSON.parse(JSON.stringify(value)));
+          },
+          async setAlarm(t: number): Promise<void> { alarms.set(name, t); },
+          async deleteAlarm(): Promise<void> { alarms.delete(name); },
+        },
+        blockConcurrencyWhile: async (fn: () => Promise<void>) => { await fn(); },
+      };
+      inst = new Ctor(stateLike, globalThis.__TEST_ENV__ ?? {});
+      instances.set(name, inst);
+      // blockConcurrencyWhile 是异步的: 记录 load promise, 让首个 stub.fetch 等它
+      // (真 runtime 保证 DO 首请求前 blockConcurrencyWhile 已完成)
+      const loadP = ((inst.loadDone as Promise<void>) ?? Promise.resolve());
+      // 附一个 no-op catch: loadDone 只在此处被创建, 若无人 await 就会变成
+      // unhandledRejection (Node 直接 FATAL)。真正错误仍由 stub.fetch await 后抛给调用方。
+      loadP.catch(() => {});
+      loads.set(name, loadP);
+    }
+    const load = loads.get(name)!;
+    return {
+      name,
+      fetch: async (url: string, init?: any) => {
+        if (DO_FAILURE) { metrics.doCalls++; throw new Error('simulated DO failure (' + name + ')'); }
+        await load;
+        return inst.fetch(new Request(String(url), init));
+      },
+    };
   }
 }
 
-export class JsD1 {
-  constructor(private db: any) {}
-  prepare(sql: string): JsStmt { return new JsStmt(this.db, sql); }
-  async batch(stmts: any[]): Promise<any[]> { return stmts.map((s: any) => (s.all ? s.all() : s.run())); }
+/** 逐出 DO 实例 (模拟 isolate 关闭/休眠), storage 保留 */
+export function killDO(name = 'state'): void { instances.delete(name); loads.delete(name); }
+
+/** 手动触发一次 alarm (生产每 5s 由 runtime 调用) */
+export async function fireAlarm(name = 'state'): Promise<void> {
+  const inst = instances.get(name);
+  if (!inst) throw new Error('DO not alive: ' + name);
+  await inst.alarm();
 }
 
-// ---------------- Durable Object (内存) ----------------
-class JsDOStorage {
-  map = new Map<string, any>();
-  alarms: number[] = [];
-  async get<T = any>(key: string): Promise<T | null> { return (this.map.get(key) ?? null) as T | null; }
-  async put(key: string, v: any): Promise<void> { this.map.set(key, v); }
-  async setAlarm(t: number): Promise<void> { this.alarms.push(t); }
-  async deleteAlarm(): Promise<void> { this.alarms.length = 0; }
-  async list(): Promise<Map<string, any>> { return this.map; }
-}
-class JsDOState {
-  storage = new JsDOStorage();
-  constructor(public id: string) {}
-  blockConcurrencyWhile(fn: () => Promise<void>): Promise<void> { return fn(); }
-}
-function toRequest(input: any, init?: any): Request {
-  if (input instanceof Request) return input;
-  return new Request(String(input), init);
+/** 直连 DO 实例 (绕过 stub.fetch 的计量, 用于断言/操作内部状态) */
+export function doInstance(name = 'state'): any {
+  const inst = instances.get(name);
+  if (!inst) throw new Error('DO not alive: ' + name);
+  return inst;
 }
 
-export class JsDONamespace {
-  instances = new Map<string, any>();
-  constructor(private makePool: (state: JsDOState, env: any) => any) {}
-  idFromName(name: string): any { return { name, toString: () => name }; }
-  get(id: any): any {
-    const key = String(id?.name ?? id);
-    if (!this.instances.has(key)) this.instances.set(key, this.makePool(new JsDOState(key), globalThis.__TEST_ENV__));
-    const inst = this.instances.get(key);
-    return { id, fetch: (input: any, init?: any) => { metrics.doCalls++; if (process.env.TRACE_DO) console.log('[DO-TRACE]', key, String(init?.body ?? '').slice(0, 120)); return inst.fetch(toRequest(input, init)); } };
-  }
-  /** 测试专用: 手动触发 DO alarm (usage 落库 / 熔断清理) */
-  async fireAlarms(): Promise<void> { for (const inst of this.instances.values()) await inst.alarm(); }
-  /** 测试专用: 读 DO 内部 usage 计数 */
-  usageSnapshot(): Record<string, any> { return Object.fromEntries(this.instances.get('pool')?.usage ?? new Map()); }
+/** 当前 alarm 目标时刻 */
+export function alarmAt(name = 'state'): number | undefined { return alarms.get(name); }
+
+/** 清空全部 DO storage 与实例 (测试间隔离) */
+export function resetStateStorage(): void {
+  backing.clear(); instances.clear(); alarms.clear(); loads.clear();
+}
+
+/** 直读 storage 里的 blob (不经过内存副本, 验证真实持久化) */
+export function readPersistedBlob(name = 'state'): any {
+  return storeFor(name).get('state') ?? null;
 }
 
 // ---------------- ExecutionContext ----------------
 export interface TestCtx {
-  executionCtx: any;
-  tasks: { p: Promise<any>; pending: boolean }[];
-  /** handler 返回时仍未完成的 waitUntil 任务数 (P0a: 客户端不等待这些任务) */
+  executionCtx: { waitUntil: (p: Promise<any>) => void };
   pendingTasks(): number;
   drain(): Promise<void>;
 }
 export function createCtx(): TestCtx {
-  const tasks: { p: Promise<any>; pending: boolean }[] = [];
-  const executionCtx = {
-    waitUntil: (p: any) => {
-      const t = { p: null as any, pending: true };
-      t.p = Promise.resolve(p).then(
-        (v) => { t.pending = false; return v; },
-        (e) => { t.pending = false; console.error('[waitUntil error]', e); },
-      );
-      tasks.push(t);
-    },
-    passThroughOnException: () => {},
-  };
+  const tasks: Promise<any>[] = [];
   return {
-    executionCtx, tasks,
-    pendingTasks: () => tasks.filter((t) => t.pending).length,
-    drain: async () => { await Promise.all(tasks.map((t) => t.p)); },
+    executionCtx: { waitUntil: (p: Promise<any>) => { tasks.push(Promise.resolve(p)); } },
+    pendingTasks: () => tasks.length,
+    drain: async () => {
+      for (let i = 0; i < tasks.length; i++) await tasks[i];
+    },
   };
 }
 
-// ---------------- Env ----------------
-// ---------------- 调试辅助 --------------
-export function rawQuery(sql: string, params: any[] = []): any[] {
-  const env: any = globalThis.__TEST_ENV__;
-  const st = env._sqlDb.prepare(sql);
-  try { st.bind(params); const out: any[] = []; while (st.step()) out.push(st.getAsObject()); return out; } finally { st.free(); }
+// ---------------- env ----------------
+export interface EnvOpts {
+  fallbackAccounts?: any[];
+  stateBootstrap?: string;
 }
-export function getDO(): any { return globalThis.__TEST_ENV__?.POOL_STATE; }
-
-export function createEnv(PoolCtor: any): any {
-  const db = new SQL.Database();
-  db.exec(migrationSql);
+export function createEnv(StateStoreCtor: any, opts: EnvOpts = {}): any {
   const env: any = {
-    DB: new JsD1(db),
-    POOL_STATE: new JsDONamespace((state: JsDOState, e: any) => new PoolCtor(state, e)),
-    ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
+    STATE_STORE: new JsStateNamespace(StateStoreCtor),
+    ASSETS: { fetch: () => new Response('not found', { status: 404 }) },
     STRATEGY: 'fefo',
     TIMEOUT_FIRST_BYTE_SECONDS: '2',
-    DASHBOARD_PASSWORD: undefined,
   };
+  if (opts.fallbackAccounts) env.FALLBACK_ACCOUNTS = JSON.stringify(opts.fallbackAccounts);
+  if (opts.stateBootstrap) env.STATE_BOOTSTRAP = opts.stateBootstrap;
   globalThis.__TEST_ENV__ = env;
-  (env as any)._sqlDb = db;
   return env;
 }
+
+// ---------------- 约定: worker 的 default export 是 Hono app ----------------
+// fetch(request, env, executionCtx) 为调用入口 (main.ts 里统一走 worker.fetch)
