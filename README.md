@@ -19,6 +19,7 @@
 | --- | --- |
 | Cloudflare Worker + Hono | 代理、管理 API、鉴权、策略调度 |
 | Durable Object `StateStore` | 账户、设置、用量窗口、请求日志、计数、熔断、并发槽；单实例单 blob（替代 D1，见下方迁移说明） |
+| DO 实例名 | 默认 `state`，可用 var `STATE_DO_NAME` 覆盖。注意：DO 实例带 5s alarm 循环，**永不 idle 逐出，也不会随新部署升级代码版本**；当实例卡在旧版本（新功能不生效）时，改用新实例名 + `STATE_LEGACY_NAME` 指向旧实例，首启自动拷一份 blob 过来（2026-12-13 线上实例卡版本的修复） |
 | Workers Assets | 托管 Vite + React 管理面板 |
 | GitHub Actions | 类型检查、前端构建、Worker 部署 |
 

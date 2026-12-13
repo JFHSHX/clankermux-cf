@@ -129,6 +129,33 @@ export class StateStore {
       console.error('[StateStore] load failed (fail-closed):', String((err as any)?.message || err));
       throw err;
     }
+    if (!stored) {
+      // 实例换名后的首启迁移 (env.STATE_LEGACY_NAME 指向旧实例)。
+      // 背景: DO 实例带着 5s alarm 循环, 永不 idle 逐出, 也不会随新部署升级代码版本 —
+      // 线上曾出现实例卡在旧版本 (state_get 不返回 keys / upsert_key 落到 unknown op),
+      // 换实例名 + 首启拷数据即可无损切到新代码。
+      const legacy = String((this.env as { STATE_LEGACY_NAME?: string })?.STATE_LEGACY_NAME ?? '').trim();
+      if (legacy) {
+        try {
+          const ns = this.env?.STATE_STORE as any;
+          const stub = ns?.get?.(ns?.idFromName?.(legacy));
+          const s: any = stub ? await stub.state_get() : null;
+          if (s && Array.isArray(s.accounts) && s.accounts.length > 0) {
+            this.blob = {
+              version: BLOB_VERSION, seq: Math.max(1, Number(s.seq) || 1),
+              accounts: s.accounts, settings: s.settings ?? {},
+              usage: s.usage ?? {}, requests: Array.isArray(s.requests) ? s.requests : [],
+              keys: Array.isArray(s.keys) ? s.keys : [], keyWindows: s.keyWindows && typeof s.keyWindows === 'object' ? s.keyWindows : {},
+              counters: s.counters ?? emptyBlob().counters,
+            };
+            await this.persist();
+            console.log('[StateStore] migrated from legacy instance', legacy, '—', this.blob.accounts.length, 'accounts,', this.blob.keys.length, 'keys');
+          }
+        } catch (err) {
+          console.error('[StateStore] legacy migration failed:', String((err as Error)?.message || err));
+        }
+      }
+    }
     if (stored && stored.version === BLOB_VERSION) {
       this.blob = stored;
     } else if (stored) {

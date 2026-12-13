@@ -33,13 +33,14 @@ export type Op =
   | { op: 'prune_requests'; keepDays: number }
   | { op: 'reset_counters' };
 
-const STATE_DO_NAME = 'state';
+/** DO 实例名: 默认 'state'; 可用 var STATE_DO_NAME 覆盖 (切新实例 = 切新代码版本) */
+const stateDoName = (env: Env): string => String((env as { STATE_DO_NAME?: string })?.STATE_DO_NAME ?? '').trim() || 'state';
 
 export class StateStore {
   private stub: DurableObjectStubLike;
 
   constructor(env: Env) {
-    const id = (env.STATE_STORE as any).idFromName(STATE_DO_NAME);
+    const id = (env.STATE_STORE as any).idFromName(stateDoName(env));
     this.stub = (env.STATE_STORE as any).get(id) as DurableObjectStubLike;
   }
 

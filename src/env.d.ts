@@ -4,6 +4,10 @@ import type { DurableObjectNamespace, ExecutionContext } from '@cloudflare/worke
 export type Env = {
   /** 全量状态 DO (账户/设置/用量/日志/计数) — 替代 D1 (2026-12-13 迁移) */
   STATE_STORE: DurableObjectNamespace;
+  /** DO 实例名 (默认 'state')。换名 = 换实例: 用于「实例卡在旧代码版本」时切到新代码 */
+  STATE_DO_NAME?: string;
+  /** 旧 DO 实例名: 新实例首启且存储为空时, 从它拷一份 blob 过来 (一次性迁移) */
+  STATE_LEGACY_NAME?: string;
   ASSETS: Fetcher;
   // 可选配置 (vars / secrets)
   DASHBOARD_PASSWORD?: string;
