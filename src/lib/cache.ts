@@ -28,22 +28,47 @@ function logStale(what: string, err: unknown): void {
 }
 
 const KEYS_TTL_MS = 3_000;
-let keysEntry: CacheEntry<any[]> | null = null;
-let lastGoodKeys: any[] | null = null;
+// keys 缓存同时维护明文 key → ApiKey 的 Map 索引 (P1-3, 2026-12-19):
+// 热路径按 key 查表 O(1) 且零拷贝; 管理列表仍返回浅拷贝数组。
+let keysEntry: CacheEntry<{ list: any[]; byKey: Map<string, any> }> | null = null;
+let lastGoodKeys: { list: any[]; byKey: Map<string, any> } | null = null;
+
+function indexKeys(list: any[]): { list: any[]; byKey: Map<string, any> } {
+  const byKey = new Map<string, any>();
+  for (const k of list) if (k && typeof k.key === 'string') byKey.set(k.key, k);
+  return { list, byKey };
+}
 
 export function invalidateKeys(): void { keysEntry = null; }
 
-/** keys 全量读缓存 (3s TTL + serve-stale; worker 侧只用于按 key 值查表) */
+/** keys 全量读缓存 (3s TTL + serve-stale) */
 export async function getKeysCached(load: () => Promise<any[]>, ttl = KEYS_TTL_MS): Promise<any[]> {
   const now = Date.now();
-  if (keysEntry && keysEntry.expiresAt > now) return keysEntry.value.map((k) => ({ ...k }));
+  if (keysEntry && keysEntry.expiresAt > now) return keysEntry.value.list.map((k) => ({ ...k }));
   try {
     const value = await load();
-    keysEntry = { value, expiresAt: now + ttl };
-    lastGoodKeys = value;
+    const indexed = indexKeys(value);
+    keysEntry = { value: indexed, expiresAt: now + ttl };
+    lastGoodKeys = indexed;
     return value.map((k) => ({ ...k }));
   } catch (err) {
-    if (lastGoodKeys) { logStale('keys', err); return lastGoodKeys.map((k) => ({ ...k })); }
+    if (lastGoodKeys) { logStale('keys', err); return lastGoodKeys.list.map((k) => ({ ...k })); }
+    throw err;
+  }
+}
+
+/** 热路径 (P1-3): 按明文 key 查 ApiKey — 命中缓存直接返回索引对象 (只读), 不拷贝全量数组 */
+export async function getKeyByValueCached(load: () => Promise<any[]>, key: string, ttl = KEYS_TTL_MS): Promise<any | null> {
+  const now = Date.now();
+  if (keysEntry && keysEntry.expiresAt > now) return keysEntry.value.byKey.get(key) ?? null;
+  try {
+    const value = await load();
+    const indexed = indexKeys(value);
+    keysEntry = { value: indexed, expiresAt: now + ttl };
+    lastGoodKeys = indexed;
+    return indexed.byKey.get(key) ?? null;
+  } catch (err) {
+    if (lastGoodKeys) { logStale('keys', err); return lastGoodKeys.byKey.get(key) ?? null; }
     throw err;
   }
 }
@@ -101,6 +126,6 @@ export async function getUsageCached<T>(key: string, load: () => Promise<T>, ttl
 }
 
 // 测试辅助 (保留 last-good: 降级路径的最后一层)
-export function resetAllCaches(): void { settingsEntry = null; accountsActiveEntry = null; accountsAllEntry = null; usageEntries.clear(); }
+export function resetAllCaches(): void { settingsEntry = null; accountsActiveEntry = null; accountsAllEntry = null; keysEntry = null; usageEntries.clear(); }
 /** 测试/排查辅助: 清除 last-good, 模拟「冷启动 + 无任何缓存」的最坏情况 */
-export function clearStale(): void { lastGoodSettings = null; lastGoodAccountsActive = null; lastGoodAccountsAll = null; }
+export function clearStale(): void { lastGoodSettings = null; lastGoodAccountsActive = null; lastGoodAccountsAll = null; lastGoodKeys = null; }

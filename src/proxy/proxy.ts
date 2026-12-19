@@ -495,16 +495,23 @@ async function relay(
 
   let sseBuf = '';
   let sseDone = false;
+  // P1-4 (2026-12-19): 每流复用一个 TextDecoder — 原实现每 chunk new 一个,
+  // 跨 chunk 边界的多字节字符会乱码; sseBuf 只保留尾部 (usage 在末块),
+  // 上限 32KB, 防长流式输出无界拼接放大内存。
+  const sseDecoder = new TextDecoder();
+  const SSE_BUF_MAX = 32 * 1024;
   const tee = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       controller.enqueue(chunk); // 原样透传, 零缓冲延迟
       try {
-        sseBuf += new TextDecoder().decode(chunk, { stream: true });
+        sseBuf += sseDecoder.decode(chunk, { stream: true });
+        if (sseBuf.length > SSE_BUF_MAX) sseBuf = sseBuf.slice(-SSE_BUF_MAX);
       } catch { /* decode 失败不影响转发 */ }
     },
     async flush() {
       if (sseDone) return;
       sseDone = true;
+      try { sseBuf += sseDecoder.decode(); } catch { /* 收尾 flush 失败忽略 */ }
       // SSE 尾部 usage: OpenAI stream_options.include_usage / Anthropic 末块
       let from: { input?: number; output?: number; cacheRead?: number; cacheCreation?: number } = {};
       try {

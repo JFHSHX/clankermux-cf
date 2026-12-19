@@ -132,8 +132,7 @@ function handleWire(provider: 'openai' | 'anthropic') {
     let keyId: string | null = null;
     const required = (settings.api_key_required ?? 'false') !== 'false';
     if (keyRaw || required) {
-      const keys = await store.listKeys();
-      const hit = keyRaw ? keys.find((k) => k.key === keyRaw) : null;
+      const hit = keyRaw ? await store.findKeyByValue(keyRaw) : null;
       if (!hit) {
         return new Response(JSON.stringify({ error: 'invalid api key' }), {
           status: 401, headers: { 'content-type': 'application/json' },

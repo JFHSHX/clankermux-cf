@@ -16,7 +16,19 @@ export const BLOB_KEY = 'state';
 export const BLOB_VERSION = 1;
 const ALARM_MS = 5_000;
 /** 内联落盘最小间隔: 突发请求下 ≤4 次写/秒, 兼顾实时性与 DO 写配额 */
-const INLINE_PERSIST_MS = 250;
+// P1-5 (2026-12-19): 内联落盘间隔 250ms → 1s — 全量 blob put 写放大明显
+// (免费版行写配额 ~17k/天), 高频请求下 4 写/秒太密; alarm 5s 兜底不变,
+// 「DO 被逐出最多丢 ~1s 记账」; 配置类变更 (账户/key/设置) 例外 — 见 CONFIG_OPS,
+// 它们在 handle 内立即落盘, 永不因防抖窗口丢失。
+const INLINE_PERSIST_MS = 1_000;
+/** 配置类 mutate op: handle 内立即落盘, 不走 1s 防抖 — 账户/key/设置等配置
+ *  绝不能因 DO 逐出丢失 (T34.5/T40 回归根因); usage_add 等热路径 op 仍防抖。 */
+const CONFIG_OPS = new Set([
+  'set_setting', 'del_setting',
+  'upsert_account', 'patch_account', 'delete_account',
+  'clear_requests', 'prune_requests', 'reset_counters',
+  'upsert_key', 'patch_key', 'delete_key', 'reset_key_usage',
+]);
 const REQUESTS_RING_MAX = 300;
 const HOUR_BUCKET_KEEP = 48;
 
@@ -285,8 +297,12 @@ export class StateStore {
         return { settings: this.blob.settings, accounts: this.blob.accounts, usage: this.blob.usage, requests: this.blob.requests, counters: this.blob.counters, keys: this.blob.keys, version: this.blob.version, seq: this.blob.seq };
 
       case 'mutate': {
-        for (const op of body.ops ?? []) this.applyOp(op);
+        const ops = body.ops ?? [];
+        for (const op of ops) this.applyOp(op);
         this.dirty = true;
+        // P1-5b: 配置类 op 立即落盘 (绕过 settle 的 inflight===0 闸门 —
+        // handle 内 settle 永远跳过, 见 fetch() finally 注释); 纯热路径 op 仍防抖。
+        if (ops.some((op: any) => CONFIG_OPS.has(String(op?.op)))) await this.persist();
         return { ok: true, seq: this.blob.seq + 1, pruned: this.lastPruneCount };
       }
 

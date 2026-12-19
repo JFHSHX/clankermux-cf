@@ -7,7 +7,7 @@
 import type { Env } from '../env.d';
 import type { Account, ApiKey, UsageWindow } from '../types';
 import type { RequestRow } from '../state-store-do';
-import { getSettingsCached, getAccountsCached, getUsageCached, getKeysCached } from './cache';
+import { getSettingsCached, getAccountsCached, getUsageCached, getKeysCached, getKeyByValueCached } from './cache';
 
 export interface DurableObjectStubLike { fetch(input: any, init?: any): Promise<Response> }
 
@@ -166,6 +166,11 @@ export class StateStore {
   /** 全量 key (TTL 3s 缓存, 管理写入后 invalidateKeys; 含明文 key, 仅内部查表用) */
   async listKeys(): Promise<ApiKey[]> {
     return getKeysCached(async () => (await this.stateGet()).keys ?? []);
+  }
+
+  /** 热路径按明文 key 查表 (P1-3: O(1) Map 索引, 不走全量数组拷贝) */
+  async findKeyByValue(key: string): Promise<ApiKey | null> {
+    return getKeyByValueCached(async () => (await this.stateGet()).keys ?? [], key);
   }
 
   async createKey(k: ApiKey): Promise<void> {
