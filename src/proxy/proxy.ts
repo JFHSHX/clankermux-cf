@@ -463,12 +463,7 @@ async function relay(
       const j = JSON.parse(bufferedBody);
       const u = j?.usage ?? j?.usage_metadata ?? j?.[0]?.usage; // OpenAI / Anthropic
       if (u) {
-        record({
-          input: u.prompt_tokens ?? u.input_tokens,
-          output: u.completion_tokens ?? u.output_tokens,
-          cacheRead: u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens,
-          cacheCreation: u.cache_creation_input_tokens,
-        });
+        record(normalizeUsage(u));
       } else record();
     } catch {
       if (bufferedBody === null) bufferedBody = ''; // body 读失败仍要给出可转发的响应
@@ -521,11 +516,12 @@ async function relay(
           if (!payload || payload === '[DONE]') continue;
           const u = JSON.parse(payload)?.usage;
           if (u) {
+            const n = normalizeUsage(u);
             from = {
-              input: u.prompt_tokens ?? u.input_tokens ?? from.input,
-              output: u.completion_tokens ?? u.output_tokens ?? from.output,
-              cacheRead: u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? from.cacheRead,
-              cacheCreation: u.cache_creation_input_tokens ?? from.cacheCreation,
+              input: n.input ?? from.input,
+              output: n.output ?? from.output,
+              cacheRead: n.cacheRead ?? from.cacheRead,
+              cacheCreation: n.cacheCreation ?? from.cacheCreation,
             };
           }
         }
@@ -553,11 +549,15 @@ async function recordAccounting(
 ): Promise<void> {
   const now = Date.now();
   try {
+    // P2-6: 统一记账口径 — 账户预算窗口 (5h/weekly) 与下游 key 计费一样,
+    // 按「扣缓存后」token 累加 (total - cacheRead; 缓存写入仍计费)。
+    // 请求日志保留完整明细 (cache_read_tokens 等原样), 统计展示不受影响。
+    const billable = billableTokens({ total, cacheRead: tokens.cacheRead });
     // 合并记账 (P0a): usage 增量 + 计数器 + 请求日志, 一次 DO 调用;
     // 跑在 waitUntil 里, 客户端不等这 1 次 DO 往返 (DO alarm 5s 内批量落盘)
     await store.recordUsageAndLog({
-      accountId: acc.id, at: now, tokens5h: total, tokensTotal: total,
-      keyId: meta.keyId ?? null, keyTokens: billableTokens({ total, cacheRead: tokens.cacheRead }),
+      accountId: acc.id, at: now, tokens5h: billable, tokensTotal: billable,
+      keyId: meta.keyId ?? null, keyTokens: billable,
       entry: {
         id: crypto.randomUUID(), timestamp: started, method: meta.method, path: meta.path,
         account_id: acc.id, provider: acc.provider, requested_model: meta.requestedModel,
@@ -577,6 +577,21 @@ async function recordAccounting(
   }
 }
 
+
+/** 归一化上游 usage。P2-6b: OpenAI 的 prompt_tokens 已含 cached_tokens, 减去缓存部分避免双算;
+ *  Anthropic 的 input_tokens 本就不含缓存读取, 不减。归一化后 total = input+output+cacheRead+cacheCreation
+ *  与上游 total_tokens 一致; billable = total - cacheRead 即真实扣缓存量 (账户窗口与 key 计费同口径)。 */
+function normalizeUsage(u: any): { input?: number; output?: number; cacheRead?: number; cacheCreation?: number } {
+  const openaiCached = u?.prompt_tokens_details?.cached_tokens;
+  const rawInput = u?.prompt_tokens ?? u?.input_tokens;
+  const input = typeof rawInput === 'number' && typeof openaiCached === 'number' ? Math.max(0, rawInput - openaiCached) : rawInput;
+  return {
+    input,
+    output: u?.completion_tokens ?? u?.output_tokens,
+    cacheRead: openaiCached ?? u?.cache_read_input_tokens,
+    cacheCreation: u?.cache_creation_input_tokens,
+  };
+}
 
 // 从响应头提取用量 (避免缓冲流)
 const USAGE_HEADER = /x[-_]?usage|anthropic[-_]usage|cf[-_]?usage/i;

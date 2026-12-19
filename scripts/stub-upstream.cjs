@@ -66,6 +66,19 @@ http.createServer((req, res) => {
         return;
       }
       // 63 个字节约等于 ~16 tokens, 用包含文本的 JSON body 不 stream
+      // P2 T44: cache-probe 模型返回带缓存读取的 usage (total=120, cacheRead=70 → billable=50)
+      if (model === 'cache-probe') {
+        res.end(JSON.stringify({
+          id: 'chatcmpl-' + count,
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'hi from stub ' + key }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 70 } },
+          x_account: key.split(' ')[1] || 'none',
+        }));
+        return;
+      }
       res.end(JSON.stringify({
         id: 'chatcmpl-' + count,
         object: 'chat.completion',

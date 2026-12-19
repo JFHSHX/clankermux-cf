@@ -519,6 +519,31 @@ async function main(): Promise<void> {
       && util.timingSafeEqualStr('', '') === true);
   }
 
+  // ---- T44: P2-6 记账口径 — 账户预算窗口按扣缓存后 token 累加 (total - cacheRead) ----
+  {
+    // 清掉前面测试遗留的账户, 保证 t44-cache 是唯一候选 (否则 roundrobin/failover 会打到别的账户)
+    const listJ44 = json<any>(await call('/api/accounts'));
+    const allAccs44: any[] = Array.isArray(listJ44) ? listJ44 : (listJ44.accounts ?? []);
+    for (const a of allAccs44) await call('/api/accounts/' + a.id, { method: 'DELETE' });
+    const idT44 = await addAccount({ name: 't44-cache', provider: 'openai', base_url: 'http://127.0.0.1:9100/v1', api_key: 'sk-t44', priority: 0 });
+    const before = st().usage[idT44]?.update5hTokens ?? 0;
+    const r44 = await call('/wire/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'cache-probe', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    check('T44.1 cache-probe 请求 → 200', r44.status === 200, r44.status + ' ' + r44.text.slice(0, 120));
+    await sleep(120); // 记账走 schedule (无 execCtx 同步兜底), 等 DO 写入完成
+    const after = st().usage[idT44]?.update5hTokens ?? 0;
+    check('T44.2 账户 5h 窗口按扣缓存累加 (120-70=50, 而非 120)', after - before === 50, before + ' → ' + after);
+    const row44 = st().requests.find((x: any) => x.account_id === idT44 && x.requested_model === 'cache-probe');
+    check('T44.3 请求日志保留完整明细 (total_tokens=120, cache_read_tokens=70)', !!row44 && row44.total_tokens === 120 && row44.cache_read_tokens === 70, row44 ? JSON.stringify({ t: row44.total_tokens, cr: row44.cache_read_tokens }) : 'no row');
+    const wt = st().usage[idT44]?.updateWeeklyTokens ?? 0;
+    check('T44.4 weekly 窗口同口径 (+50)', wt === 50, String(wt));
+    const del = await call('/api/accounts/' + idT44, { method: 'DELETE' });
+    check('T44.5 清理: 删除测试账户 → 200', del.status === 200, String(del.status));
+  }
+
   // ---------------- 汇总 ----------------
   await stopStubs();
   try { if (process.platform !== 'win32') execSync('pkill -f stub-upstream.cjs || true'); } catch {}

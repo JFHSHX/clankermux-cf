@@ -8,8 +8,8 @@
 - **负载均衡**：FEFO、least-busy、round-robin、session、priority；支持会话粘性和策略模拟。
 - **高可用**：首字节超时、故障转移、429/529 熔断、单飞恢复探测、指数退避；也可一键切到「永不熔断模式」（只换 key，不隔离账户）。
 - **并发控制**：按账户设置 `max_concurrent`，由分片 Durable Object 管理在途槽位。
-- **低开销记账**：响应后通过 `waitUntil` 异步写日志；用量、计数、请求日志合并成 Durable Object 的一次 `record` 命令。
-- **下游 API Key 模块**：随机生成 `cmk-` 前缀的下游 key，可限制可用模型、每分钟请求数（RPM）和 token 用量（缓存读取不计费）。
+- **低开销记账**：响应后通过 `waitUntil` 异步写日志；用量、计数、请求日志合并成 Durable Object 的一次 `record` 命令。用量按上游风格归一化：OpenAI 的 `prompt_tokens` 含 `cached_tokens`，扣缓存后 `total_tokens` 与上游返回一致，计费按扣缓存口径。
+- **下游 API Key 模块**：随机生成 `cmk-` 前缀的下游 key，可限制可用模型、每分钟请求数（RPM）和 token 用量（缓存读取不计费；账户预算窗口 5h/weekly 同口径按扣缓存累计）。
 - **管理面板**：账户、策略、模型、用量、请求日志、熔断状态和下游 API Key 集中管理。
 - **日志维护**：可按设置关闭请求日志；支持导出、清理及每天 02:00 UTC 自动裁剪。
 
@@ -71,7 +71,7 @@ npm run build:web       # 构建管理面板
 npx wrangler deploy --dry-run --outdir tmp-dry
 ```
 
-本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、永不熔断模式、下游 API Key（生成/模型白名单/RPM/token 配额/缓存不计费）、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级、站点路径迁移（根路径 403 / 子路径入口 / 未知 404）等场景。当前为 **108 passed / 0 failed**。
+本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、永不熔断模式、下游 API Key（生成/模型白名单/RPM/token 配额/缓存不计费）、用量窗口滚动、记账口径统一（扣缓存，账户窗口与 key 计费同口径）、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级、站点路径迁移（根路径 403 / 子路径入口 / 未知 404）等场景。当前为 **119 passed / 0 failed**。
 
 ## 部署
 
@@ -176,7 +176,7 @@ x-admin-token: <DASHBOARD_PASSWORD>
 - **随机生成**：面板「API Key」页创建，明文只在创建响应里出现一次（形如 `cmk-` + 32 位 base62），之后一律脱敏显示。
 - **模型限制**：`allowed_models` 留空 = 不限制；填了则只放行列表内模型（白名单外返回 403 `model not allowed`）。
 - **RPM 限制**：`rpm_limit` = 0 表示不限；>0 时按 60 秒滑动窗口限流，超了返回 429 `rate_limited` + `retry_after`（秒）。窗口时间戳存在 DO 里，重启不丢。
-- **Token 用量**：`token_quota` = 0 表示不限；>0 时累计「非缓存」token（`total_tokens` 减去缓存读取部分，缓存写入照算），请求前已用量达到配额即返回 429 `quota_exceeded`。被拒（401/403/429）和失败的请求不计用量。
+- **Token 用量**：`token_quota` = 0 表示不限；>0 时累计「非缓存」token（`total_tokens` 减去缓存读取部分，缓存写入照算），请求前已用量达到配额即返回 429 `quota_exceeded`。被拒（401/403/429）和失败的请求不计用量。账户预算窗口（5h/weekly）同样按扣缓存后口径累计。
 
 调用时带上 key（两种都认）：
 
@@ -325,7 +325,7 @@ curl https://clankermux.example.com/api/accounts \
 - JSON 响应只解析一次，SSE 用 `TransformStream` tee 透传，不为记账阻塞首 chunk。
 - 记账通过 `execCtx.waitUntil` 移出客户端等待路径。
 - 全池状态读合并为一次 `state_get`；账户、设置、用量使用短 TTL 缓存 + serve-stale 兜底。
-- 用量写入合并进一次 `record` 命令：同一 5 小时窗口累加、跨窗口清零，避免并发丢失更新；落盘由 alarm(5s) + 内联节流(≤4 写/秒) 双保险。
+- 用量写入合并进一次 `record` 命令：同一 5 小时窗口累加、跨窗口清零，避免并发丢失更新；落盘由 alarm(5s) + 内联防抖(≥1s 间隔) 双保险，配置类变更（账户/key/设置）立即落盘不受节流。
 - 模型列表刷新使用 single-flight + `Promise.allSettled`，单个坏上游不会拖垮面板。
 
 ## 目录结构
