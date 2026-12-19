@@ -470,6 +470,31 @@ async function main(): Promise<void> {
     resetAllCaches();
   }
 
+  section('T42 站点路径迁移 (根路径拒绝 + 子路径入口)');
+  {
+    // 根路径及变体: 403 空体, 不重定向, 不进入 ASSETS (不返回页面内容)
+    const roots = ['/', '/index.html', '/?x=1'];
+    for (const p of roots) {
+      const r = await call(p);
+      check('T42.1 根路径 ' + p + ' → 403 空体', r.status === 403 && r.text === '' && !r.headers['location'], r.status + ' body=' + JSON.stringify(r.text.slice(0, 40)));
+    }
+    // 子路径入口走页面 (ASSETS 在本地 stub 为 404 → 返回内置兜底页 200 text/html), 且不含跳转
+    for (const p of ['/main', '/key', '/apikey']) {
+      const r = await call(p);
+      check('T42.2 ' + p + ' → 页面 200 (非 403/404)', r.status === 200 && (r.headers['content-type'] ?? '').includes('text/html') && !r.headers['location'], r.status + ' ' + (r.headers['content-type'] ?? ''));
+    }
+    // 未知 /api 路径不再被静态 catch-all 吞成 200 HTML
+    const unk = await call('/api/does-not-exist');
+    check('T42.3 未知 /api 路径 → 404 (不再吞成 200 HTML)', unk.status === 404, unk.status + ' ' + unk.text.slice(0, 60));
+    // 非 /assets 未知路径 → 404 (不是页面内容)
+    const unk2 = await call('/whatever');
+    check('T42.4 未知路径 → 404 空体', unk2.status === 404 && unk2.text === '', unk2.status + ' body=' + JSON.stringify(unk2.text.slice(0, 40)));
+    // /api 与 /wire /health 不受影响
+    check('T42.5 /health 仍 200', (await call('/health')).status === 200);
+    check('T42.6 /api/keys 无鉴权 → 200 (本地无密码; 线上有密码时为 401)', (await call('/api/keys')).status === 200);
+    resetAllCaches();
+  }
+
   // ---------------- 汇总 ----------------
   await stopStubs();
   try { if (process.platform !== 'win32') execSync('pkill -f stub-upstream.cjs || true'); } catch {}

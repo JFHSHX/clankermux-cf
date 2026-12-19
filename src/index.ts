@@ -49,9 +49,35 @@ app.all('/wire/*', (c) => c.json({ error: 'unknown wire mount' }, 404));
 // ---------- 健康 ----------
 app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
 
+// ---------- 站点路径迁移 (根路径拒绝; 前端只走 /main /key /apikey) ----------
+// 根路径 / 及其常见变体一律 403 空体拒绝, 不返回页面、不重定向、不转发给 ASSETS 或上游。
+// 注意: 「不产生请求」在 HTTP 层做不到 (Cloudflare 边缘已收到连接才到 Worker),
+// 只能是「不进入后端应用」; 真正让网络层无请求需要 DNS 不解析/防火墙丢弃/停监听 (见部署文档)。
+app.all('/', (c) => new Response(null, { status: 403 }));
+app.all('/index.html', (c) => new Response(null, { status: 403 }));
+
+// 子路径页面入口: 直接把页面 HTML 返回 (同一构建产物, 资源仍走 /assets/*)
+// 用 ASSETS.fetch 指定 /index.html — 不依赖 Worker 读到文件系统外的东西。
+function pageEntry(appPath: string) {
+  return async (c: any) => {
+    const url = new URL(c.req.url);
+    url.pathname = '/index.html';
+    const resp = await c.env.ASSETS.fetch(new Request(url.toString(), c.req));
+    if (resp.status !== 404) return resp;
+    return new Response('<html><body><h1>ClankerMux</h1><p>未构建前端. 请先运行 <code>npm run build:web</code>.</p></body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+  };
+}
+app.get('/main', pageEntry('/main'));
+app.get('/key', pageEntry('/key'));
+app.get('/apikey', pageEntry('/apikey'));
+
 // ---------- 前端静态资源 ----------
-// 若资产存在则由 ASSETS 提供; 否则返回内置提示页
+// 若资产存在则由 ASSETS 提供; 否则返回内置提示页。
+// 仅放行 /assets/* (前端构建产物), 其余未知路径 404 — 避免 /api/usage 这类
+// 未注册路由被前端 fallback 的 200 HTML 吞掉 (之前返回「未构建前端」页)。
 app.get('*', async (c) => {
+  const pn = new URL(c.req.url).pathname;
+  if (!pn.startsWith('/assets/')) return new Response(null, { status: 404 });
   try {
     const resp = await c.env.ASSETS.fetch(c.req.raw);
     if (resp.status !== 404) return resp;

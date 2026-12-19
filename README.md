@@ -13,6 +13,8 @@
 - **管理面板**：账户、策略、模型、用量、请求日志、熔断状态和下游 API Key 集中管理。
 - **日志维护**：可按设置关闭请求日志；支持导出、清理及每天 02:00 UTC 自动裁剪。
 
+- **站点路径迁移（2026-12-19）**：根路径 `/` 与 `/index.html` 一律空体 403 拒绝（不返回页面、不重定向、不转发给 ASSETS）；管理面板只走 `/main`、`/key`、`/apikey` 三个子路径入口，`/assets/*` 照常提供构建产物；未知路径与未知 `/api/*` 返回 404（不再被静态 catch-all 吞成 200 HTML）。
+
 ## 架构
 
 | 组件 | 用途 |
@@ -20,7 +22,7 @@
 | Cloudflare Worker + Hono | 代理、管理 API、鉴权、策略调度 |
 | Durable Object `StateStore` | 账户、设置、用量窗口、请求日志、计数、熔断、并发槽；单实例单 blob（替代 D1，见下方迁移说明） |
 | DO 实例名 | 默认 `state`，可用 var `STATE_DO_NAME` 覆盖。注意：DO 实例带 5s alarm 循环，**永不 idle 逐出，也不会随新部署升级代码版本**；当实例卡在旧版本（新功能不生效）时，改用新实例名 + `STATE_LEGACY_NAME` 指向旧实例，首启自动拷一份 blob 过来（2026-12-13 线上实例卡版本的修复） |
-| Workers Assets | 托管 Vite + React 管理面板 |
+| Workers Assets | 托管 Vite + React 管理面板（前端入口走 `/main`、`/key`、`/apikey`，资源走 `/assets/*`） |
 | GitHub Actions | 类型检查、前端构建、Worker 部署 |
 
 正常代理热路径 0 次 DO 调用：worker 侧对设置（3s）、账户（5s）、用量（30s）做 TTL 缓存 + serve-stale 兜底；只有熔断变更、停机恢复或并发准入时才访问 DO。
@@ -69,7 +71,7 @@ npm run build:web       # 构建管理面板
 npx wrangler deploy --dry-run --outdir tmp-dry
 ```
 
-本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、永不熔断模式、下游 API Key（生成/模型白名单/RPM/token 配额/缓存不计费）、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级等场景。当前为 **98 passed / 0 failed**。
+本地回归覆盖代理主路径、SSE 记账、429/529 故障转移、熔断恢复、永不熔断模式、下游 API Key（生成/模型白名单/RPM/token 配额/缓存不计费）、用量窗口滚动、请求环上限、并发记账、DO 落盘与重启恢复、DO 故障降级、站点路径迁移（根路径 403 / 子路径入口 / 未知 404）等场景。当前为 **108 passed / 0 failed**。
 
 ## 部署
 
@@ -266,6 +268,21 @@ curl https://clankermux.example.com/api/accounts \
   -H "x-admin-token: $DASHBOARD_PASSWORD"
 ```
 
+## 站点路径与根路径访问策略
+
+管理面板原通过根路径 `/` 访问，现迁到子路径入口（同一构建产物，无需改构建配置）：
+
+| 路径 | 行为 |
+| --- | --- |
+| `/`、`/index.html`、`/?x=1` | 空体 **403**。不返页面、不 301/302、不转发给 ASSETS/上游，不产生后端应用日志 |
+| `/main`、`/key`、`/apikey` | 面板页面入口（返回同一份 `index.html`） |
+| `/assets/*` | 前端构建产物（JS/CSS） |
+| 其他未知路径、未知 `/api/*` | 404 空体（未知 `/api/*` 不再被静态 catch-all 吞成 200 HTML） |
+| `/api/*`、`/wire/*`、`/health` | 行为不变 |
+
+配置层面：`wrangler.toml` 的 `[assets]` 必须设 `run_worker_first = true`（配 `html_handling = "none"`、`not_found_handling = "none"`），否则静态资产层会在 Worker 之前直接响应 `/index.html`（`/` 会 200 返回页面、`/index.html` 会 307 跳到 `/`），Worker 里的 403 根本不生效——2026-12-19 部署后线上复现过，加上该配置后 `/` 才稳定返回 403 空体。注意：Cloudflare 边缘仍然会先收到 TCP/HTTP 请求，所谓「不产生请求」只能做到「进入后端应用前拒绝」。
+
+**「不产生请求」的层级说明**：Worker/边缘层只能做到「请求到达边缘后、在进入后端应用之前拒绝」（403 空体，应用日志无记录）；要网络层完全不产生请求，只能 DNS 不解析根域名、防火墙丢弃或停止监听 —— 但域名必须子路径可用，所以 DNS 不能停，根路径 403 已经是最干净的实现方式。若使用 Nginx/网关前置，用 `location = / { return 403; }`（空体）即可，同样不给后端日志。
 ## 主要 API
 
 | 方法与路径 | 用途 |

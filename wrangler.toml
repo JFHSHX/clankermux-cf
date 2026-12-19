@@ -8,6 +8,11 @@ compatibility_date = "2024-11-01"
 [assets]
 directory = "./web/dist"
 binding = "ASSETS"
+# 所有请求先进入 Worker 代码 (根路径拒绝 / 子路径入口 / 未知 404 都在 Worker 里处理);
+# 不让静态资产层在 Worker 之前直接响应 /index.html (否则 / 会被直接返回页面并绕过 403)。
+run_worker_first = true
+html_handling = "none"
+not_found_handling = "none"
 
 # Durable Object — 全量状态存储 (替代 D1: 2026-12-12 D1 读配额耗尽事故后迁移)
 # accounts/settings/usage/requests/counters 全在一个 blob, alarm 5s 落盘。
