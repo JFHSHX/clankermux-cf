@@ -58,6 +58,12 @@ function Overview({ go, toast }: { go: (t: Tab) => void; toast: (m: string) => v
 
   useEffect(() => { load().catch(() => {}); }, [load]);
 
+  // P3: 自动刷新 — 15s 轮询; 切 tab 组件卸载即停, 不与后端 3s TTL 缓存打架
+  useEffect(() => {
+    const t = setInterval(() => { load().catch(() => {}); }, 15000);
+    return () => clearInterval(t);
+  }, [load]);
+
   if (!stats) return <div className="card muted">加载中…</div>;
 
   const utilTotal = stats.utilization?.reduce((x: any, u: any) => x + u.utilization, 0) || 0;
@@ -502,6 +508,12 @@ function Usage() {
     setStats(s); setRequests(r.requests || []);
   }, []);
   useEffect(() => { load(hours); }, [load, hours]);
+
+  // P3: 自动刷新 — 15s 轮询当前时间窗; 切 tab 组件卸载即停
+  useEffect(() => {
+    const t = setInterval(() => { load(hours).catch(() => {}); }, 15000);
+    return () => clearInterval(t);
+  }, [load, hours]);
 
   if (!stats) return <div className="card muted">加载中…</div>;
 
