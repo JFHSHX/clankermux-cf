@@ -9,6 +9,7 @@ import { invalidateSettings, invalidateAccounts, invalidateKeys, resetAllCaches,
 import { modelsUrlFor, modelsAuthFor } from '../proxy/proxy';
 import type { Account, ApiKey } from '../types';
 import { generateApiKey, maskKey, normalizeAllowedModels } from '../lib/api-keys';
+import { timingSafeEqualStr } from '../lib/util';
 import { crypto } from './_crypto';
 
 
@@ -31,10 +32,7 @@ api.post('/admin/import', async (c) => {
   const want = c.env.STATE_IMPORT_TOKEN;
   if (!want) return c.json({ error: 'import disabled' }, 404);
   const got = c.req.header('x-import-token') || '';
-  // 定长异或比较, 防时序侧信道
-  let diff = got.length === want.length ? 0 : 1;
-  for (let i = 0; i < want.length; i++) diff |= (got.charCodeAt(i) ^ want.charCodeAt(i));
-  if (diff !== 0) return c.json({ error: 'unauthorized' }, 401);
+  if (!timingSafeEqualStr(got, want)) return c.json({ error: 'unauthorized' }, 401);
 
   const body = await c.req.json().catch(() => null) as any;
   const blob = body && body.blob ? body.blob : body;
@@ -50,12 +48,14 @@ api.post('/admin/import', async (c) => {
   return c.json({ ok: true, accounts: out.accounts ?? blob.accounts.length });
 });
 
-// 简单认证: 若配置了 DASHBOARD_PASSWORD, 管理接口需要 x-admin-token
+// 简单认证: 若配置了 DASHBOARD_PASSWORD, 管理接口需要 x-admin-token。
+// 只认请求头 (2026-12-19 安全收口: ?token= 查询参数会让密码进入访问日志/Referer, 已移除);
+// 比较用定长异或, 防时序侧信道 (与 /api/admin/import 一致)。
 api.use('*', async (c, next) => {
   const secret = c.env.DASHBOARD_PASSWORD;
   if (secret) {
-    const provided = c.req.header('x-admin-token') || c.req.query('token');
-    if (provided !== secret) return c.json({ error: 'unauthorized' }, 401);
+    const provided = c.req.header('x-admin-token') || '';
+    if (!timingSafeEqualStr(provided, secret)) return c.json({ error: 'unauthorized' }, 401);
   }
   await next();
 });

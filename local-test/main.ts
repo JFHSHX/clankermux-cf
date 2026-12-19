@@ -495,6 +495,30 @@ async function main(): Promise<void> {
     resetAllCaches();
   }
 
+  // ---------------- T43 P0 安全: 管理认证收口 (定长比较 + 去 query token + 删 debug_fetch) ----------------
+  section('T43 管理认证收口 (P0 安全)');
+  {
+    const pw = 'T43-pw-secret';
+    const envPw = { ...env, DASHBOARD_PASSWORD: pw };
+    const ok = await call('/api/settings', { method: 'GET', headers: { 'x-admin-token': pw } }, envPw);
+    check('T43.1 正确 x-admin-token → 200', ok.status === 200, ok.status + ' ' + ok.text.slice(0, 60));
+    const bad = await call('/api/settings', { method: 'GET', headers: { 'x-admin-token': 'wrong-pw' } }, envPw);
+    check('T43.2 错误密码 → 401', bad.status === 401, String(bad.status));
+    const shortPw = await call('/api/settings', { method: 'GET', headers: { 'x-admin-token': pw.slice(0, -1) } }, envPw);
+    check('T43.3 长度不同密码 → 401 (定长比较)', shortPw.status === 401, String(shortPw.status));
+    const q = await call('/api/settings?token=' + encodeURIComponent(pw), { method: 'GET' }, envPw);
+    check('T43.4 ?token= 查询参数不再放行 → 401', q.status === 401, q.status + ' ' + q.text.slice(0, 60));
+    const dbg = await call('/api/__debug_fetch?url=http://127.0.0.1:1/');
+    check('T43.5 /api/__debug_fetch 已移除 → 404', dbg.status === 404, String(dbg.status));
+    const util = await import('../src/lib/util');
+    check('T43.6 timingSafeEqualStr 纯函数: 相等 true / 不等或异长 false',
+      util.timingSafeEqualStr('abc', 'abc') === true
+      && util.timingSafeEqualStr('abc', 'abd') === false
+      && util.timingSafeEqualStr('abc', 'ab') === false
+      && util.timingSafeEqualStr('', 'x') === false
+      && util.timingSafeEqualStr('', '') === true);
+  }
+
   // ---------------- 汇总 ----------------
   await stopStubs();
   try { if (process.platform !== 'win32') execSync('pkill -f stub-upstream.cjs || true'); } catch {}

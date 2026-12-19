@@ -23,24 +23,6 @@ const app = new Hono<Bindings>();
 // ---------- 挂载管理 API ----------
 app.route('/api', api);
 
-// 诊断: 测试 worker 到任意 URL 的出站 fetch 连通性 (仅本地调试)
-app.get('/api/__debug_fetch', async (c) => {
-  try {
-    const target = c.req.query('url') || 'http://localhost:9100/health';
-    const method = c.req.query('method') || 'GET';
-    const r = await fetch(target, {
-      method,
-      headers: { 'content-type': 'application/json' },
-      body: method === 'POST' ? JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }] }) : undefined,
-      signal: AbortSignal.timeout(8000),
-    });
-    const txt = await r.text();
-    return c.json({ ok: true, status: r.status, target, method, body: txt.slice(0, 300) });
-  } catch (err: any) {
-    return c.json({ ok: false, error: String(err?.message || err) }, 502);
-  }
-});
-
 // ---------- 代理入口 ----------
 app.all('/wire/openai/*', handleWire('openai'));
 app.all('/wire/anthropic/*', handleWire('anthropic'));
