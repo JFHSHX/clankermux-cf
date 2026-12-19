@@ -303,6 +303,8 @@ export class StateStore {
         // P1-5b: 配置类 op 立即落盘 (绕过 settle 的 inflight===0 闸门 —
         // handle 内 settle 永远跳过, 见 fetch() finally 注释); 纯热路径 op 仍防抖。
         if (ops.some((op: any) => CONFIG_OPS.has(String(op?.op)))) await this.persist();
+        // seq 语义 = 「下一次落盘的预告值」: 配置类分支刚已落盘, 此值比刚写入的大 1;
+        // 当前全仓无消费者 — 勿当乐观锁/缓存失效凭据用 (评审 低-1)。
         return { ok: true, seq: this.blob.seq + 1, pruned: this.lastPruneCount };
       }
 

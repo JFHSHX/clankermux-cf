@@ -168,7 +168,8 @@ export class StateStore {
     return getKeysCached(async () => (await this.stateGet()).keys ?? []);
   }
 
-  /** 热路径按明文 key 查表 (P1-3: O(1) Map 索引, 不走全量数组拷贝) */
+  /** 热路径按明文 key 查表 (P1-3: O(1) Map 索引, 不走全量数组拷贝)。
+   *  返回的是缓存内共享对象 — 调用方只读, 勿 mutate (评审 低-4)。 */
   async findKeyByValue(key: string): Promise<ApiKey | null> {
     return getKeyByValueCached(async () => (await this.stateGet()).keys ?? [], key);
   }
