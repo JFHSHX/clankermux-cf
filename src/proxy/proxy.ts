@@ -249,6 +249,21 @@ export async function proxyRequest(
   // 故障转移循环: 按候选依次尝试
   let lastErr = '';
   let failover = 0;
+  // 大 body 流式透传: meta.body 为空且带 bodyStream 时, 用 tee 支持 failover 重发
+  // 第一次尝试直接用原流; 余下候选分支 (MAX_FAILOVER) 预先 tee 好, 每次失败换下一条。
+  const usesStream = (meta.method !== 'GET' && meta.method !== 'HEAD') && !!meta.bodyStream && !meta.body;
+  const streamAttempts: ReadableStream<Uint8Array>[] = [];
+  if (usesStream) {
+    let cur: ReadableStream<Uint8Array> = meta.bodyStream as ReadableStream<Uint8Array>;
+    const maxAttempts = Math.min(ranked.length, MAX_FAILOVER + 1);
+    for (let k = 0; k < maxAttempts; k++) {
+      if (k === maxAttempts - 1) { streamAttempts.push(cur); break; }
+      const [a, b] = cur.tee();
+      streamAttempts.push(a);
+      cur = b;
+    }
+  }
+  let streamAttemptIdx = 0;
   let decision: RouteDecision = {
     strategy: meta.strategy, decision: 'selected', selectedAccountId: ranked[0].id,
     candidatesCount: ranked.length, failoverReason: null, affinityKey: meta.affinityKey ?? null,
@@ -300,11 +315,18 @@ export async function proxyRequest(
     } else {
       upstreamHeaders.set('authorization', `Bearer ${acc.api_key}`);
     }
+    const streamBody = usesStream
+      ? streamAttempts[Math.min(streamAttemptIdx, streamAttempts.length - 1)]
+      : undefined;
+    if (usesStream) streamAttemptIdx++;
     const init: RequestInit = {
       method: meta.method,
       headers: upstreamHeaders,
-      body: meta.method === 'GET' || meta.method === 'HEAD' ? undefined : meta.body,
+      body: meta.method === 'GET' || meta.method === 'HEAD'
+        ? undefined
+        : (usesStream ? streamBody : meta.body),
       redirect: 'follow',
+      ...(usesStream ? { duplex: 'half' } as any : {}),
     };
 
     let upstreamRes: Response;
@@ -436,8 +458,13 @@ async function relay(
   };
   // 用量三源合并: 响应体 usage > 响应头 > 请求体估算
   const pick = (a?: number, b?: number, c?: number) => a ?? b ?? c ?? 0;
-  const estimate = () =>
-    opts.parsedBody !== undefined ? estimateTokensFromParsed(opts.parsedBody) : estimateTokens(meta.body);
+  const estimate = () => {
+    if (opts.parsedBody !== undefined) return estimateTokensFromParsed(opts.parsedBody);
+    if (meta.body) return estimateTokens(meta.body);
+    // 流式大 body: 无整包 string, 用已知字节数粗略估算 (chars ≈ bytes)
+    if (meta.bodyLength !== undefined) return { input: Math.ceil(meta.bodyLength / 4), output: 0, cacheRead: 0, cacheCreation: 0 };
+    return { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+  };
 
   /** 只记账一次 (JSON 解析完成 / 流式 flush 各触发一次, done 标记防重入) */
   let done = false;

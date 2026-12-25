@@ -544,6 +544,73 @@ async function main(): Promise<void> {
     check('T44.5 清理: 删除测试账户 → 200', del.status === 200, String(del.status));
   }
 
+  // ---- T45: 大 body 流式透传 (免费档 CPU 10ms 限制) ----
+  {
+    section('T45 大 body 流式透传 (tee/failover/估算)');
+    // 清理账户 → 只留正常 stub + 一个 429 stub 做 failover 测试
+    const listJ45 = json<any>(await call('/api/accounts'));
+    const allAccs45: any[] = Array.isArray(listJ45) ? listJ45 : (listJ45.accounts ?? []);
+    for (const a of allAccs45) await call('/api/accounts/' + a.id, { method: 'DELETE' });
+    await startStub(9103, 'always429');
+    const idOk45 = await addAccount({ name: 't45-ok', provider: 'openai', base_url: 'http://127.0.0.1:9100/v1', api_key: 'k45', priority: -5 });
+    const idRl45 = await addAccount({ name: 't45-rl', provider: 'openai', base_url: 'http://127.0.0.1:9103/v1', api_key: 'rl45', priority: -6 });
+    await saveSettings({ circuit_breaker_mode: 'off', api_key_required: 'false' });
+
+    // 构造 > 32KB 的大 body (走流式路径), model 在最前面
+    const bigText = 'x'.repeat(60000);
+    const bigObj = { model: 'gpt-4o', messages: [{ role: 'user', content: bigText }], stream: false };
+    const bigStr = JSON.stringify(bigObj);
+    const r45a = await call('/wire/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: bigStr,
+    });
+    check('T45.1 大 body (60KB) 流式透传 → 200', r45a.status === 200 && r45a.text.includes('hi from stub'), r45a.status + ' ' + r45a.text.slice(0, 100));
+    await sleep(80);
+    // 流式大 body 记账用上游 usage (该 stub 返回 10/5), 请求日志取该条
+    const row45a = st().requests.filter((x: any) => x.account_id === idOk45 && x.requested_model === 'gpt-4o').pop();
+    check('T45.2 大 body requested_model 提取正确 (从窥探解析)', !!row45a, 'no row');
+    check('T45.3 大 body 请求正常记账 (requested_model=gpt-4o, total_tokens=15)', row45a?.total_tokens === 15 && row45a?.requested_model === 'gpt-4o', JSON.stringify({ t: row45a?.total_tokens, m: row45a?.requested_model }));
+
+    // failover: 429 账户优先, 大 body 经 tee 重发到健康账户
+    await patchAccount(idRl45, { priority: -20 });
+    const r45b = await call('/wire/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: bigStr,
+    });
+    check('T45.4 大 body + 429 failover → 200 (tee 重发成功)', r45b.status === 200 && r45b.text.includes('hi from stub'), r45b.status + ' ' + r45b.text.slice(0, 120));
+
+    // SSE 大 body 流式
+    const r45c = await call('/wire/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: bigText }], stream: true }),
+    });
+    check('T45.5 大 body SSE → 200 且包含 [DONE]', r45c.status === 200 && r45c.text.includes('[DONE]') && r45c.text.includes('chatcmpl-stream'), r45c.status + ' ' + r45c.text.slice(0, 100));
+
+    // 小 body 仍走原路径 (回归)
+    const r45d = await call('/wire/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    check('T45.6 小 body 回归 → 200', r45d.status === 200, String(r45d.status));
+
+    // 大 body 但 model 不在前 8KB 窥探窗口 (兜底: requestedModel 为 null 仍能转发成功)
+    const r45e = await call('/wire/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: bigText }], model: 'gpt-4o' }),
+    });
+    check('T45.7 大 body model 在尾部 → 仍 200 (窥探失败不阻塞)', r45e.status === 200 && r45e.text.includes('hi from stub'), r45e.status + ' ' + r45e.text.slice(0, 100));
+
+    // 清理
+    await saveSettings({ circuit_breaker_mode: 'on' });
+    await call('/api/accounts/' + idOk45, { method: 'DELETE' });
+    await call('/api/accounts/' + idRl45, { method: 'DELETE' });
+  }
+
   // ---------------- 汇总 ----------------
   await stopStubs();
   try { if (process.platform !== 'win32') execSync('pkill -f stub-upstream.cjs || true'); } catch {}

@@ -65,6 +65,10 @@ export interface RequestMeta {
   keyId?: string | null;
   header: Headers;
   body: string;
+  /** 请求体字节流 (大 body 流式透传; 未设置 body 时使用) */
+  bodyStream?: ReadableStream<Uint8Array> | null;
+  /** 请求体字节数 (无整包 string 时估算用) */
+  bodyLength?: number;
   strategy: LoadBalancingStrategy;
 }
 

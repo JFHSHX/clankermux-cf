@@ -86,6 +86,61 @@ function getBalancer(strategy: LoadBalancingStrategy, sessionHours: number) {
   return b;
 }
 
+// ---- 大 body 流式透传支持 (免费档 CPU 10ms 限制, 见 1102 排查) ----
+// 小 body 全量读入; 超过阈值走流式, 只窥探 model 字段与总字节数。
+const STREAM_BODY_THRESHOLD = 32 * 1024;
+const MODEL_PEEK_BYTES = 8 * 1024;
+
+/**
+ * 从可读流里窥探前 maxBytes 字节并尽力解析出 model 字段 (JSON.parse 失败/截断返回 undefined),
+ * 不消费 body 流本身 — 末尾调用 reader.cancel() 释放锁, 原始 req.body 之后仍可被 proxyRequest tee。
+ * 截断 JSON 的 model 通常在最前面 ({"model":"..."}), 用正则兜底也能取到。
+ */
+async function peekJsonFromStream(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  maxBytes: number,
+): Promise<unknown> {
+  if (!stream) return undefined;
+  // tee: 窥探分支 cancel 不影响另一个分支 (原始 body 流可继续供 proxyRequest 透传)。
+  // 若直接对 req.body getReader()+cancel, workerd 会取消底层流导致后续转发拿到空 body。
+  const [probeBranch] = stream.tee();
+  const reader = probeBranch.getReader();
+  const chunks: Uint8Array[] = [];
+  let n = 0;
+  try {
+    while (n < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        n += value.byteLength;
+        if (n >= maxBytes) break;
+      }
+    }
+  } catch {
+    /* 窥探失败不影响转发 */
+  } finally {
+    try { await reader.cancel(); } catch { /* ignore */ }
+  }
+  if (chunks.length === 0) return undefined;
+  const buf = new Uint8Array(Math.min(n, maxBytes));
+  let off = 0;
+  for (const c of chunks) {
+    const take = Math.min(c.byteLength, buf.length - off);
+    if (take <= 0) break;
+    buf.set(c.subarray(0, take), off);
+    off += take;
+  }
+  const text = new TextDecoder().decode(buf);
+  try {
+    return JSON.parse(text);
+  } catch {
+    // 截断/非 JSON: 轻量正则取 model 字段 (截断 JSON 用字符串扫描, 不做 JSON.parse)
+    const m = text.match(/"model"\s*:\s*"([^"]+)"/);
+    return m ? { model: m[1] } : undefined;
+  }
+}
+
 // 代理处理器工厂
 function handleWire(provider: 'openai' | 'anthropic') {
   // Hono 只会传 (c, next); executionCtx 从 c.executionCtx 取 (fetch(req, env, execCtx) 时可用)
@@ -112,12 +167,25 @@ function handleWire(provider: 'openai' | 'anthropic') {
     const circuitBreaker = (settings.circuit_breaker_mode ?? env.CIRCUIT_BREAKER_MODE ?? 'on') !== 'off';
     const eligibility = new Eligibility(store, { budget5h, budgetWeekly, circuitBreaker });
 
-    // 组装请求元数据 — body 只解析一次, 复用给估算与 requestedModel (P2)
-    const body = req.method === 'GET' || req.method === 'HEAD' ? '' : await req.text();
+    // 组装请求元数据 — 小 body (≤ STREAM_BODY_THRESHOLD) 全量读入并解析一次 (兼容旧行为);
+    // 大 body (长上下文 chat ~数百KB) 走流式透传: 只窥探前 N KB 提取 model, 不整包 stringify/parse,
+    // 避免 workerd 里 req.text()+JSON.parse 的 CPU 超过免费档 10ms 上限 (Error 1102)。
+    const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+    const cl = Number(req.headers.get('content-length') ?? NaN);
+    const isLarge = hasBody && Number.isFinite(cl) && cl > STREAM_BODY_THRESHOLD;
+    let body = '';
+    let bodyStream: ReadableStream<Uint8Array> | null = null;
+    let bodyLength: number | undefined;
     let parsed: unknown;
-    try {
-      parsed = JSON.parse(body);
-    } catch { /* 非 JSON 或空 */ }
+    if (hasBody && isLarge) {
+      bodyStream = req.body;
+      bodyLength = Number.isFinite(cl) ? cl : undefined;
+      parsed = await peekJsonFromStream(bodyStream, MODEL_PEEK_BYTES);
+    } else if (hasBody) {
+      body = await req.text();
+      bodyLength = body.length;
+      try { parsed = JSON.parse(body); } catch { /* 非 JSON 或空 */ }
+    }
     const requestedModel =
       ((parsed as any)?.model || (parsed as any)?.model_id || (parsed as any)?.modelID || null) as string | null;
 
@@ -175,6 +243,8 @@ function handleWire(provider: 'openai' | 'anthropic') {
       keyId,
       header: req.headers,
       body,
+      bodyStream,
+      bodyLength,
       strategy,
       affinityKey: sourceApiKey,
     };
