@@ -93,17 +93,20 @@ const MODEL_PEEK_BYTES = 8 * 1024;
 
 /**
  * 从可读流里窥探前 maxBytes 字节并尽力解析出 model 字段 (JSON.parse 失败/截断返回 undefined),
- * 不消费 body 流本身 — 末尾调用 reader.cancel() 释放锁, 原始 req.body 之后仍可被 proxyRequest tee。
+ * 同时返回剩余的可转发分支 (forward)。
+ *
+ * 关键 (2026-12-25 事故修复): 对传入的流只 tee 一次 — 窥探用 probeBranch, 转发用 forwardBranch。
+ * 旧实现 tee 后丢弃另一分支、仍让调用方对「原 stream」再 tee: ReadableStream.tee() 会锁住原流,
+ * 第二次 tee 在规范下必然抛 TypeError (Invalid state: ReadableStream is locked), 线上表现为
+ * 所有 >32KB 的 chat 请求秒级 500 (小请求不走流式路径所以正常)。绝不能对同一个流二次 tee。
  * 截断 JSON 的 model 通常在最前面 ({"model":"..."}), 用正则兜底也能取到。
  */
 async function peekJsonFromStream(
   stream: ReadableStream<Uint8Array> | null | undefined,
   maxBytes: number,
-): Promise<unknown> {
-  if (!stream) return undefined;
-  // tee: 窥探分支 cancel 不影响另一个分支 (原始 body 流可继续供 proxyRequest 透传)。
-  // 若直接对 req.body getReader()+cancel, workerd 会取消底层流导致后续转发拿到空 body。
-  const [probeBranch] = stream.tee();
+): Promise<{ parsed: unknown; forward?: ReadableStream<Uint8Array> }> {
+  if (!stream) return { parsed: undefined };
+  const [probeBranch, forwardBranch] = stream.tee();
   const reader = probeBranch.getReader();
   const chunks: Uint8Array[] = [];
   let n = 0;
@@ -120,9 +123,11 @@ async function peekJsonFromStream(
   } catch {
     /* 窥探失败不影响转发 */
   } finally {
-    try { await reader.cancel(); } catch { /* ignore */ }
+    // fire-and-forget: 不 await cancel — undici (Node 本地测试) 在另一分支未消费时
+    // cancel() 可能永不 resolve, await 会让请求挂死；workerd 下 cancel 立即返回, 行为等价。
+    try { void reader.cancel().catch(() => {}); } catch { /* ignore */ }
   }
-  if (chunks.length === 0) return undefined;
+  if (chunks.length === 0) return { parsed: undefined, forward: forwardBranch };
   const buf = new Uint8Array(Math.min(n, maxBytes));
   let off = 0;
   for (const c of chunks) {
@@ -132,13 +137,15 @@ async function peekJsonFromStream(
     off += take;
   }
   const text = new TextDecoder().decode(buf);
+  let parsed: unknown;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch {
     // 截断/非 JSON: 轻量正则取 model 字段 (截断 JSON 用字符串扫描, 不做 JSON.parse)
     const m = text.match(/"model"\s*:\s*"([^"]+)"/);
-    return m ? { model: m[1] } : undefined;
+    parsed = m ? { model: m[1] } : undefined;
   }
+  return { parsed, forward: forwardBranch };
 }
 
 // 代理处理器工厂
@@ -178,9 +185,12 @@ function handleWire(provider: 'openai' | 'anthropic') {
     let bodyLength: number | undefined;
     let parsed: unknown;
     if (hasBody && isLarge) {
-      bodyStream = req.body;
+      // 只 tee 一次 (2026-12-25 事故): 窥探 + 转发共用一次 tee 的两个分支,
+      // 原始 req.body 被 tee 锁住后不可再次 tee (会抛 TypeError → 500)。
+      const peek = await peekJsonFromStream(req.body, MODEL_PEEK_BYTES);
+      parsed = peek.parsed;
+      bodyStream = peek.forward ?? null;
       bodyLength = Number.isFinite(cl) ? cl : undefined;
-      parsed = await peekJsonFromStream(bodyStream, MODEL_PEEK_BYTES);
     } else if (hasBody) {
       body = await req.text();
       bodyLength = body.length;

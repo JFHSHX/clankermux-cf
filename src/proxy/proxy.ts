@@ -253,14 +253,26 @@ export async function proxyRequest(
   // 第一次尝试直接用原流; 余下候选分支 (MAX_FAILOVER) 预先 tee 好, 每次失败换下一条。
   const usesStream = (meta.method !== 'GET' && meta.method !== 'HEAD') && !!meta.bodyStream && !meta.body;
   const streamAttempts: ReadableStream<Uint8Array>[] = [];
+  let streamBodyUsable = usesStream;
   if (usesStream) {
-    let cur: ReadableStream<Uint8Array> = meta.bodyStream as ReadableStream<Uint8Array>;
-    const maxAttempts = Math.min(ranked.length, MAX_FAILOVER + 1);
-    for (let k = 0; k < maxAttempts; k++) {
-      if (k === maxAttempts - 1) { streamAttempts.push(cur); break; }
-      const [a, b] = cur.tee();
-      streamAttempts.push(a);
-      cur = b;
+    try {
+      let cur: ReadableStream<Uint8Array> = meta.bodyStream as ReadableStream<Uint8Array>;
+      const maxAttempts = Math.min(ranked.length, MAX_FAILOVER + 1);
+      for (let k = 0; k < maxAttempts; k++) {
+        if (k === maxAttempts - 1) { streamAttempts.push(cur); break; }
+        const [a, b] = cur.tee();
+        streamAttempts.push(a);
+        cur = b;
+      }
+    } catch (err) {
+      // 防御: bodyStream 已被锁/不可 tee (正常不会走到 — index.ts 只 tee 一次并交出 forward 分支)。
+      // 绝不能让 tee 异常变成未捕获 500 (2026-12-25 事故: 二次 tee → TypeError → 所有大 body 秒级 500)。
+      // 退回首个已分出的分支继续尝试 (无 failover 重发能力, 但本次请求能转发)。
+      console.error('[proxy] bodyStream tee failed, falling back to first branch:', String((err as any)?.message || err));
+      if (streamAttempts.length === 0) {
+        if (meta.bodyStream) streamAttempts.push(meta.bodyStream);
+        streamBodyUsable = streamAttempts.length > 0;
+      }
     }
   }
   let streamAttemptIdx = 0;
@@ -315,10 +327,10 @@ export async function proxyRequest(
     } else {
       upstreamHeaders.set('authorization', `Bearer ${acc.api_key}`);
     }
-    const streamBody = usesStream
+    const streamBody = streamBodyUsable
       ? streamAttempts[Math.min(streamAttemptIdx, streamAttempts.length - 1)]
       : undefined;
-    if (usesStream) streamAttemptIdx++;
+    if (streamBodyUsable) streamAttemptIdx++;
     const init: RequestInit = {
       method: meta.method,
       headers: upstreamHeaders,

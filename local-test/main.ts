@@ -557,12 +557,16 @@ async function main(): Promise<void> {
     await saveSettings({ circuit_breaker_mode: 'off', api_key_required: 'false' });
 
     // 构造 > 32KB 的大 body (走流式路径), model 在最前面
+    // 关键: 必须显式带 content-length — 真实 workerd 入站请求一定带该头, 但 undici Request
+    // 不会自动生成, 不带的话 isLarge=false 会静默走小 body 老路径, T45 就测不到流式代码
+    // (2026-12-25 线上 500 事故正是这样逃过了本地测试)。
     const bigText = 'x'.repeat(60000);
     const bigObj = { model: 'gpt-4o', messages: [{ role: 'user', content: bigText }], stream: false };
     const bigStr = JSON.stringify(bigObj);
+    const bigHeaders = { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(bigStr)) };
     const r45a = await call('/wire/openai/v1/chat/completions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: bigHeaders,
       body: bigStr,
     });
     check('T45.1 大 body (60KB) 流式透传 → 200', r45a.status === 200 && r45a.text.includes('hi from stub'), r45a.status + ' ' + r45a.text.slice(0, 100));
@@ -576,16 +580,17 @@ async function main(): Promise<void> {
     await patchAccount(idRl45, { priority: -20 });
     const r45b = await call('/wire/openai/v1/chat/completions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: bigHeaders,
       body: bigStr,
     });
     check('T45.4 大 body + 429 failover → 200 (tee 重发成功)', r45b.status === 200 && r45b.text.includes('hi from stub'), r45b.status + ' ' + r45b.text.slice(0, 120));
 
     // SSE 大 body 流式
+    const sseStr = JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: bigText }], stream: true });
     const r45c = await call('/wire/openai/v1/chat/completions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: bigText }], stream: true }),
+      headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(sseStr)) },
+      body: sseStr,
     });
     check('T45.5 大 body SSE → 200 且包含 [DONE]', r45c.status === 200 && r45c.text.includes('[DONE]') && r45c.text.includes('chatcmpl-stream'), r45c.status + ' ' + r45c.text.slice(0, 100));
 
@@ -598,10 +603,11 @@ async function main(): Promise<void> {
     check('T45.6 小 body 回归 → 200', r45d.status === 200, String(r45d.status));
 
     // 大 body 但 model 不在前 8KB 窥探窗口 (兜底: requestedModel 为 null 仍能转发成功)
+    const tailStr = JSON.stringify({ messages: [{ role: 'user', content: bigText }], model: 'gpt-4o' });
     const r45e = await call('/wire/openai/v1/chat/completions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ messages: [{ role: 'user', content: bigText }], model: 'gpt-4o' }),
+      headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(tailStr)) },
+      body: tailStr,
     });
     check('T45.7 大 body model 在尾部 → 仍 200 (窥探失败不阻塞)', r45e.status === 200 && r45e.text.includes('hi from stub'), r45e.status + ' ' + r45e.text.slice(0, 100));
 
